@@ -1,13 +1,14 @@
 # 截图库重写建议：固定上游对齐与本库额外工作
 
-日期：2026-10-26。状态：设计与验收建议，尚未实施运行时代码重写。
+日期：2026-10-26；上游基线更新：2026-11-08。状态：设计与验收建议，尚未实施运行时代码重写。
 本库参考为 `8650535` 所记录的源码版本 3.0.0 / C ABI 2；具体问题与代码依据见 [改进清单](OPTIMIZATION_RECOMMENDATIONS.md)。
 
 ## 1. 固定基线与目标
 
-本计划的上游仅指 MaaFramework `0fc6025c2fc224a171b57d89505e8d47acd2a8b1`，不指最新主线。
-对应 MaaUtils 子模块固定为 `f8994a38ddc6858800dfea8a04e958a0adbfb184`；实际构建时另记录 OpenCV、SDK 和系统依赖版本。
-`b8d1550` 已存在本库移植差异，只可作历史参考。PR #1587 在本轮核对时未合并，不能当作固定上游已具备的行为。
+本计划固定上游为 MaaFramework [`d8298517762d9c673dd0474864e01e619bb17eb0`](https://github.com/MaaXYZ/MaaFramework/tree/d8298517762d9c673dd0474864e01e619bb17eb0)，即 2026-11-08 核对时的 main；后续不会自动跟随主线。
+对应 MaaUtils 子模块为 `55be777e326db9419f45b4082e2bf2a1ed10e697`；实际构建时另记录 OpenCV、SDK 和系统依赖版本。
+旧基线为 `0fc6025c2fc224a171b57d89505e8d47acd2a8b1` / `f8994a38ddc6858800dfea8a04e958a0adbfb184`。`b8d1550` 已存在本库移植差异，只可作历史参考。
+PR #1587 已于 2026-11-04 合入新基线；窗口几何、Portal 和依赖变化及待验收项见 [上游基线更新](UPSTREAM_ALIGNMENT.md)。
 
 “完美对齐的提取库”指忠实保留该上游的拟保留功能、算法、默认值和可观察行为，且移植不引入额外错误；
 这不意味着上游没有缺陷，也不自动包含本库新增的目标、元数据、策略和 ABI。
@@ -23,7 +24,7 @@
 
 | 批次 | 目标 | 本轮条目 | 放行条件 |
 | --- | --- | --- | --- |
-| A：上游行为对齐 | 恢复并证明固定上游行为 | 已编号建议中主要为 F1 的行为部分；完整重写还须建立全后端对齐矩阵 | 行为对照通过，未对齐项明确列出，不作零遗漏保证 |
+| A：上游行为对齐 | 恢复并证明固定上游行为 | 已编号建议中包括 F1 和 F6 的行为部分；完整重写还须建立全后端对齐矩阵 | 行为对照通过，未对齐项明确列出，不作零遗漏保证 |
 | B：正确性与契约修复 | 保证像素、资源、状态与已启用能力的正确性 | F2–F5、B1–B6、L1/O1，F1 的安全实现适配，必要错误与回归处理 | 对应边界与失败回归通过，失败不能伪装为成功或静默降级 |
 | C：维护与性能优化 | 改善理解、维护和经测量确认的成本 | M1–M5 的维护部分、T1–T4 | 维护改动保持行为；性能改动有可比较数据和正确性门禁 |
 
@@ -35,7 +36,7 @@ M4 的主要/清理错误因果保留和 M5 的必要回归随 A/B 修复交付�
 
 ## 3. A：F1 的行为对齐与全面基线验收
 
-固定上游 [PseudoMinimizeHelper.cpp](https://github.com/MaaXYZ/MaaFramework/blob/0fc6025c2fc224a171b57d89505e8d47acd2a8b1/source/MaaWin32ControlUnit/Screencap/PseudoMinimizeHelper.cpp) 表明：
+固定上游 [PseudoMinimizeHelper.cpp](https://github.com/MaaXYZ/MaaFramework/blob/d8298517762d9c673dd0474864e01e619bb17eb0/source/MaaWin32ControlUnit/Screencap/PseudoMinimizeHelper.cpp) 表明：
 
 1. 暂停截图期间仍有独立观察，约每 100ms 检查目标激活并恢复窗口。
 2. 伪最小化目标成为前台即可协调恢复，不强制要求新键鼠输入。
@@ -48,9 +49,16 @@ M4 的主要/清理错误因果保留和 M5 的必要回归随 A/B 修复交付�
 如果保留当前的恢复后前台快照/输入时间过滤，即使补回独立观察器，也应记录为恢复判据与上游仍有差异。
 只有恢复条件和暂停期间观察均通过，才可说明该行为项对齐。100ms 是上游检查周期，不能宣传成硬实时上限。
 
-完整基线验收不能只测 F1。还应覆盖各后端像素/几何、前台回退与冷却、FramePool 清队列和超时回放、
+完整基线验收不能只测 F1 和 F6。还应覆盖各后端像素/几何、前台回退与冷却、FramePool 清队列和超时回放、
 PipeWire 回放/停流、候选测速和 None/default 方法语义，以及失败和资源副作用。
 像素转换、异常输入和窗口状态要分别验证，不能只凭函数文本相近或主流程成功断言全库一致。
+
+### 3.1 F6：窗口几何与合并后的上游
+
+上游精确全屏 popup 豁免、一次几何复核和普通窗口 `rcWork` 校正均须纳入 A 的对照；
+本库当前工具函数以外矩形和 ±8px 容差判断，普通窗口使用 `rcMonitor`，且当前仓库未发现其调用点。
+是否让重写后的后端调用该行为及是否保留严格不移动窗口的路径须明确决策，不能将上游行为宣传为现有 SDK 行为。
+按 [上游基线更新](UPSTREAM_ALIGNMENT.md) 的矩阵验证，包括失败、竞争与实际桌面场景。
 
 ## 4. B：必要的正确性、边界与契约修复
 
@@ -72,9 +80,9 @@ PipeWire 回放/停流、候选测速和 None/default 方法语义，以及失�
 | L1 | 区分停流、暂停、资源释放、会话关闭、销毁及各代次 | 本库公开生命周期契约需要单独定义 |
 | O1 | 可写交付帧不污染内部缓存或其他持有帧 | 本库所有权正确性要求，优先于 T1 减少复制 |
 
-固定源码依据：[PipeWire](https://github.com/MaaXYZ/MaaFramework/blob/0fc6025c2fc224a171b57d89505e8d47acd2a8b1/source/MaaLinuxControlUnit/Screencap/PipeWireScreencap.cpp)、
-[MemfdBuffer](https://github.com/MaaXYZ/MaaFramework/blob/0fc6025c2fc224a171b57d89505e8d47acd2a8b1/source/MaaLinuxControlUnit/Base/MemfdBuffer.cpp)、
-[WaylandClient](https://github.com/MaaXYZ/MaaFramework/blob/0fc6025c2fc224a171b57d89505e8d47acd2a8b1/source/MaaLinuxControlUnit/Wayland/WaylandClient.cpp)。
+固定源码依据：[PipeWire](https://github.com/MaaXYZ/MaaFramework/blob/d8298517762d9c673dd0474864e01e619bb17eb0/source/MaaLinuxControlUnit/Screencap/PipeWireScreencap.cpp)、
+[MemfdBuffer](https://github.com/MaaXYZ/MaaFramework/blob/d8298517762d9c673dd0474864e01e619bb17eb0/source/MaaLinuxControlUnit/Base/MemfdBuffer.cpp)、
+[WaylandClient](https://github.com/MaaXYZ/MaaFramework/blob/d8298517762d9c673dd0474864e01e619bb17eb0/source/MaaLinuxControlUnit/Wayland/WaylandClient.cpp)。
 
 ### 4.2 两个不能混入修复的默认行为变更
 
