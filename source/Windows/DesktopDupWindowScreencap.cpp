@@ -1,9 +1,6 @@
 #include "maa-capture/Windows/DesktopDupWindowScreencap.h"
 
-#include <algorithm>
-
 #include "maa-capture/Windows/ForegroundUtils.h"
-#include "maa-capture/Windows/HwndUtils.hpp"
 #include "maa-capture/Logger.h"
 
 MWS_NS_BEGIN
@@ -11,7 +8,7 @@ MWS_NS_BEGIN
 std::optional<Image> DesktopDupWindowScreencap::capture_image()
 {
     if (!hwnd_) {
-        LogError << "hwnd_ is nullptr";
+        error_ = capture_error(MAA_WS_TARGET_NOT_FOUND, MAA_WS_STAGE_CAPTURE, "DXGI window capture has no window handle", method_);
         return std::nullopt;
     }
 
@@ -19,96 +16,56 @@ std::optional<Image> DesktopDupWindowScreencap::capture_image()
         LogWarn << "Failed to ensure foreground window before screencap";
     }
 
+    auto image = DesktopDupScreencap::capture_image();
+    if (!image) return std::nullopt;
 
-
-    // 调用基类方法获取全屏截图（BGR格式）
-    auto opt_img = DesktopDupScreencap::capture_image();
-    if (!opt_img) {
-        return std::nullopt;
-    }
-    const Image& img = *opt_img;
-
-    // 获取窗口客户区在屏幕上的位置（相对于整个虚拟桌面）
-    RECT client_rect_screen = get_window_client_rect_screen();
-    if (client_rect_screen.right <= client_rect_screen.left || client_rect_screen.bottom <= client_rect_screen.top) {
-        LogError << "Invalid client rect" << VAR(client_rect_screen.left) << VAR(client_rect_screen.top) << VAR(client_rect_screen.right)
-                 << VAR(client_rect_screen.bottom);
-        return std::nullopt;
-    }
-
-    // 获取当前输出（显示器）的桌面坐标
-    RECT output_desktop = get_output_desktop_coordinates();
-    if (output_desktop.right <= output_desktop.left || output_desktop.bottom <= output_desktop.top) {
-        LogError << "Failed to get output desktop coordinates";
-        return std::nullopt;
-    }
-
-    // 将窗口坐标转换为相对于该显示器的坐标
-    int client_width = client_rect_screen.right - client_rect_screen.left;
-    int client_height = client_rect_screen.bottom - client_rect_screen.top;
-    int crop_x = client_rect_screen.left - output_desktop.left;
-    int crop_y = client_rect_screen.top - output_desktop.top;
-
-    // 检查裁剪区域是否在图像范围内
-    if (crop_x < 0 || crop_y < 0 || crop_x + client_width > img.cols || crop_y + client_height > img.rows) {
-        LogError << "Client rect out of bounds" << VAR(crop_x) << VAR(crop_y) << VAR(client_width) << VAR(client_height) << VAR(img.cols)
-                 << VAR(img.rows) << VAR(output_desktop.left) << VAR(output_desktop.top);
-        return std::nullopt;
-    }
-
-    // 裁剪出窗口客户区
-    Rect roi(crop_x, crop_y, client_width, client_height);
-    Image cropped = img.roi(roi);
-
-    return cropped;
-}
-
-RECT DesktopDupWindowScreencap::get_window_client_rect_screen() const
-{
-    RECT client_rect = { 0 };
-    RECT result = { 0 };
-
-    // 获取窗口客户区（相对于窗口）
+    RECT client_rect {};
+    SetLastError(ERROR_SUCCESS);
     if (!GetClientRect(hwnd_, &client_rect)) {
-        LogError << "GetClientRect failed, error code: " << GetLastError();
-        return result;
+        const auto native = GetLastError();
+        error_ = capture_error(MAA_WS_CAPTURE_FAILED, MAA_WS_STAGE_CAPTURE, "GetClientRect failed for DXGI crop", method_, native, native ? "Win32" : "");
+        return std::nullopt;
+    }
+    const auto width = int64_t(client_rect.right) - client_rect.left;
+    const auto height = int64_t(client_rect.bottom) - client_rect.top;
+    if (width <= 0 || height <= 0) {
+        error_ = capture_error(MAA_WS_UNSUPPORTED_GEOMETRY, MAA_WS_STAGE_CAPTURE, "DXGI window has an empty or invalid client area", method_);
+        return std::nullopt;
     }
 
-    // 将客户区左上角转换为屏幕坐标（相对于整个虚拟桌面）
-    POINT client_top_left = { client_rect.left, client_rect.top };
-    if (!ClientToScreen(hwnd_, &client_top_left)) {
-        LogError << "ClientToScreen failed, error code: " << GetLastError();
-        return result;
+    POINT origin { client_rect.left, client_rect.top };
+    SetLastError(ERROR_SUCCESS);
+    if (!ClientToScreen(hwnd_, &origin)) {
+        const auto native = GetLastError();
+        error_ = capture_error(MAA_WS_CAPTURE_FAILED, MAA_WS_STAGE_CAPTURE, "ClientToScreen failed for DXGI crop", method_, native, native ? "Win32" : "");
+        return std::nullopt;
     }
-
-    // 计算客户区在屏幕上的位置（只需要转换左上角，然后加上宽高）
-    result.left = client_top_left.x;
-    result.top = client_top_left.y;
-    result.right = client_top_left.x + (client_rect.right - client_rect.left);
-    result.bottom = client_top_left.y + (client_rect.bottom - client_rect.top);
-
-    return result;
-}
-
-RECT DesktopDupWindowScreencap::get_output_desktop_coordinates() const
-{
-    RECT result = { 0 };
 
     if (!dxgi_output_) {
-        LogError << "dxgi_output_ is nullptr";
-        return result;
+        error_ = capture_error(MAA_WS_CAPTURE_FAILED, MAA_WS_STAGE_CAPTURE, "DXGI window crop requires a selected output", method_);
+        return std::nullopt;
+    }
+    DXGI_OUTPUT_DESC output_desc {};
+    const auto hr = dxgi_output_->GetDesc(&output_desc);
+    if (FAILED(hr)) {
+        error_ = capture_error(MAA_WS_CAPTURE_FAILED, MAA_WS_STAGE_CAPTURE, "IDXGIOutput1::GetDesc failed for DXGI crop", method_, hr, "HRESULT");
+        return std::nullopt;
+    }
+    const auto& output = output_desc.DesktopCoordinates;
+    if (output.right <= output.left || output.bottom <= output.top) {
+        error_ = capture_error(MAA_WS_UNSUPPORTED_GEOMETRY, MAA_WS_STAGE_CAPTURE, "DXGI crop has empty or invalid output bounds", method_);
+        return std::nullopt;
     }
 
-    DXGI_OUTPUT_DESC output_desc;
-    HRESULT ret = dxgi_output_->GetDesc(&output_desc);
-    if (FAILED(ret)) {
-        LogError << "GetDesc failed" << VAR(ret);
-        return result;
+    // Virtual-desktop coordinates may be negative. Validate in 64 bits before narrowing to an image ROI.
+    const auto x = int64_t(origin.x) - output.left;
+    const auto y = int64_t(origin.y) - output.top;
+    if (x < 0 || y < 0 || x + width > image->cols || y + height > image->rows) {
+        error_ = capture_error(MAA_WS_UNSUPPORTED_GEOMETRY, MAA_WS_STAGE_CAPTURE, "DXGI window crop is outside the captured image", method_);
+        return std::nullopt;
     }
-
-    // DesktopCoordinates 是显示器在虚拟桌面中的位置
-    result = output_desc.DesktopCoordinates;
-    return result;
+    // A view keeps the desktop stride, exposing pixels outside the window between rows.
+    return image->roi(int(x), int(y), int(width), int(height)).clone();
 }
 
 MWS_NS_END

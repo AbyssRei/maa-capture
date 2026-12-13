@@ -463,13 +463,16 @@ int main(int argc,char** argv) {
     MaaWSError error {};auto snapshot=MonitorSnapshot::create(error);if(!snapshot||snapshot->items.empty()){std::fprintf(stderr,"No desktop snapshot: %s\n",error.message);return 2;}
     WNDCLASSW cls {};cls.lpfnWndProc=procedure;cls.hInstance=GetModuleHandleW(nullptr);cls.lpszClassName=L"MwsColorFixture";RegisterClassW(&cls);
     std::filesystem::path output;double soak_seconds=0;unsigned focus_cycles=0;
+    bool lease_only = false;
     for(int i=1;i<argc;++i){
         const std::string arg=argv[i];
         if(arg=="--output"&&i+1<argc)output=argv[++i];
         else if(arg=="--soak-seconds"&&i+1<argc)soak_seconds=std::stod(argv[++i]);
         else if(arg=="--focus-cycles"&&i+1<argc)focus_cycles=unsigned(std::stoul(argv[++i]));
+        else if(arg=="--lease-only")lease_only=true;
         else return 64;
     }
+    if (lease_only && (!output.empty() || focus_cycles || soak_seconds != 0)) return 64;
     if(!output.empty())std::filesystem::create_directories(output);
     for(const auto& monitor:snapshot->items) {
         HWND h=CreateWindowExW(WS_EX_TOPMOST|WS_EX_TOOLWINDOW,cls.lpszClassName,L"maa-capture pixel validation",WS_POPUP,
@@ -480,6 +483,7 @@ int main(int argc,char** argv) {
         if(focus_cycles){if(!focus_trials(h,monitor,focus_cycles,output))return 17;continue;}
         if(!lifetime_contracts(h)){std::fprintf(stderr,"Window lifetime contracts failed\n");return 14;}
         if(!lease_contracts(h)){std::fprintf(stderr,"Shared lease contracts failed\n");return 11;}
+        if (lease_only) continue;
         InvalidateRect(h,nullptr,TRUE);UpdateWindow(h);pump();
         if(!cache_contracts(h)){std::fprintf(stderr,"Frame cache contracts failed\n");return 13;}
         if(!enhancement_contracts(h,monitor))return 16;
@@ -525,6 +529,10 @@ int main(int argc,char** argv) {
             InvalidateRect(h,nullptr,TRUE);UpdateWindow(h);pump();
             if(!soak_contracts(h,soak_seconds))return 15;
         }
+    }
+    if (lease_only) {
+        std::printf("Owned-window lifetime and shared lease checks passed on %zu display(s)\n", snapshot->items.size());
+        return 0;
     }
     ScreencapMgr missing({CaptureTarget::monitor("win32:missing")});
     if(missing.connect()||missing.screencap())return 10;

@@ -160,6 +160,15 @@ bool PseudoMinimizeHelper::ensure_not_minimized() {
     if (!state_->transaction.observe(ops)) return false;
     if (had_mutation && !state_->transaction.modified()) { ++state_->generation; state_->holders = 0; }
     if (leased_ && generation_ != state_->generation) leased_ = false;
+    if (state_->transaction.modified() && !state_->transaction.applied()) {
+        // A prior attempt still owns rollback, not an active lease. Recover it
+        // before inspecting the window state or letting any helper join.
+        if (!state_->transaction.restore(ops, true)) {
+            detail::retain(hwnd_, state_, state_->transaction.modified());
+            return false;
+        }
+        detail::retain(hwnd_, state_, false);
+    }
     if (!state_->transaction.modified() && IsIconic(hwnd_)) {
         state_->nonactivating_restore = strict_background_;
         if (!state_->property_installed) {
@@ -173,7 +182,7 @@ bool PseudoMinimizeHelper::ensure_not_minimized() {
         }
         LogDebug << "pseudo-minimize applied generation=" << state_->generation;
     }
-    if (state_->transaction.modified() && !leased_) {
+    if (state_->transaction.applied() && !leased_) {
         state_->nonactivating_restore |= strict_background_;
         ++state_->holders; leased_ = true; generation_ = state_->generation;
     }
@@ -207,7 +216,7 @@ bool PseudoMinimizeHelper::revert_pseudo_minimize() { return stop(); }
 bool PseudoMinimizeHelper::is_pseudo_minimized() const {
     if (!state_) return false;
     std::lock_guard lock(state_->mutex);
-    return leased_ && generation_ == state_->generation && state_->transaction.modified();
+    return leased_ && generation_ == state_->generation && state_->transaction.applied();
 }
 bool PseudoMinimizeHelper::logically_minimized(HWND hwnd) {
     auto state = detail::lookup(hwnd, false);

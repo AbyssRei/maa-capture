@@ -1,5 +1,6 @@
 #include "maa-capture/Windows/PrintWindowScreencap.h"
 
+#include "GdiBitmap.hpp"
 #include "maa-capture/Windows/HwndUtils.hpp"
 #include "maa-capture/Logger.h"
 
@@ -38,57 +39,35 @@ std::optional<Image> PrintWindowScreencap::capture_window(HWND capture_hwnd)
         return std::nullopt;
     }
 
-    HDC hdc = nullptr;
-    HDC mem_dc = nullptr;
-    HBITMAP bitmap = nullptr;
-    HGDIOBJ old_obj = nullptr;
-
-    OnScopeLeave([&]() {
-        if (old_obj) {
-            SelectObject(mem_dc, old_obj);
-        }
-        if (bitmap) {
-            DeleteObject(bitmap);
-        }
-        if (mem_dc) {
-            DeleteDC(mem_dc);
-        }
-        if (hdc) {
-            ReleaseDC(capture_hwnd, hdc);
-        }
-    });
-
     // 创建与窗口兼容的 DC
-    hdc = GetDC(capture_hwnd);
+    HDC hdc = GetDC(capture_hwnd);
     if (!hdc) {
         LogError << "GetDC failed, error code: " << GetLastError();
         return std::nullopt;
     }
 
-    mem_dc = CreateCompatibleDC(hdc);
-    if (!mem_dc) {
+    OnScopeLeave([&]() { ReleaseDC(capture_hwnd, hdc); });
+    detail::GdiBitmap capture;
+    capture.dc = CreateCompatibleDC(hdc);
+    if (!capture.dc) {
         LogError << "CreateCompatibleDC failed, error code: " << GetLastError();
         return std::nullopt;
     }
 
-    bitmap = CreateCompatibleBitmap(hdc, width, height);
-    if (!bitmap) {
+    capture.bitmap = CreateCompatibleBitmap(hdc, width, height);
+    if (!capture.bitmap) {
         LogError << "CreateCompatibleBitmap failed, error code: " << GetLastError();
         return std::nullopt;
     }
 
-    old_obj = SelectObject(mem_dc, bitmap);
-    if (!old_obj) {
-        LogError << "SelectObject failed, error code: " << GetLastError();
-        return std::nullopt;
-    }
+    if (!capture.select(error_, method_)) return std::nullopt;
 
     // 使用PrintWindow捕获窗口内容
     // 使用PW_CLIENTONLY | PW_RENDERFULLCONTENT标志:
     // - PW_CLIENTONLY (0x1): 只获取客户端区域
     // - PW_RENDERFULLCONTENT (0x2): 捕获非最小化后台窗口
     constexpr UINT nFlags = PW_CLIENTONLY | PW_RENDERFULLCONTENT;
-    if (!PrintWindow(capture_hwnd, mem_dc, nFlags)) {
+    if (!PrintWindow(capture_hwnd, capture.dc, nFlags)) {
         LogError << "PrintWindow failed, error code: " << GetLastError();
         return std::nullopt;
     }
@@ -102,10 +81,9 @@ std::optional<Image> PrintWindowScreencap::capture_window(HWND capture_hwnd)
     bmi.bmiHeader.biBitCount = 32;
     bmi.bmiHeader.biCompression = BI_RGB;
 
-    SelectObject(mem_dc, old_obj);
-    old_obj = nullptr;
+    if (!capture.deselect(error_, method_)) return std::nullopt;
     Image mat(height, width, 4);
-    if (GetDIBits(mem_dc, bitmap, 0, height, mat.data, &bmi, DIB_RGB_COLORS) != height) {
+    if (GetDIBits(capture.dc, capture.bitmap, 0, height, mat.data, &bmi, DIB_RGB_COLORS) != height) {
         LogError << "GetDIBits failed, error code: " << GetLastError();
         return std::nullopt;
     }
