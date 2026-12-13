@@ -20,7 +20,8 @@ if __name__=="__main__":
         subprocess.run(["cmake","--build",str(build),"--config","Release","--parallel"],check=True)
         subprocess.run(["ctest","--test-dir",str(build),"-C","Release","--output-on-failure"],check=True)
         subprocess.run(["cmake","--install",str(build),"--config","Release","--prefix",str(prefix)],check=True)
-        subprocess.run(["cmake","-S",str(source/"tests/install-consumer"),"-B",str(consumer),f"-DCMAKE_PREFIX_PATH={prefix}"],check=True)
+        subprocess.run(["cmake","-S",str(source/"tests/install-consumer"),"-B",str(consumer),
+                        f"-DCMAKE_PREFIX_PATH={prefix}","-DMWS_TEST_PACKAGE_COMPONENTS=ON"],check=True)
         subprocess.run(["cmake","--build",str(consumer),"--config","Release","--parallel"],check=True)
         env=os.environ.copy();env["PATH"]=str(prefix/"bin")+os.pathsep+env.get("PATH","")
         exe=consumer/"Release/maa_capture_consumer.exe" if os.name=="nt" else consumer/"maa_capture_consumer"

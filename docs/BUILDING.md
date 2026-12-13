@@ -22,6 +22,12 @@ cmake -S tests/install-consumer -B build-consumer -DCMAKE_PREFIX_PATH="$PWD/buil
 cmake --build build-consumer --config Release --parallel
 ```
 
+安装后的包支持 `find_package(maa-capture CONFIG REQUIRED)`，也支持显式请求
+`find_package(maa-capture CONFIG REQUIRED COMPONENTS maa-capture)`；两种写法都链接
+`maa-capture::maa-capture`。未知必选组件会使查找失败，未知可选组件不会。
+这是 `find_package` 的组件名，不是 `cmake --install --component` 的安装分组。
+用独立构建目录配置消费者并加 `-DMWS_TEST_PACKAGE_COMPONENTS=ON` 可验证显式组件及缺失组件的行为。
+
 Windows 运行消费者前把安装目录的 bin 加入 PATH，并在 finally 恢复环境。
 Python 回归入口为 bindings/python/tests/test_binding.py，可传原生库绝对路径；
 源树运行时临时设置 PYTHONPATH=bindings/python/src，结束后恢复。
