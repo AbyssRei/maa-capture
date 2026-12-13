@@ -270,6 +270,9 @@ hs_err_pid*
 replay_pid*
 
 # ---> Node
+# Local npm init manifest; the actual package is under bindings/nodejs.
+/package.json
+
 # Logs
 logs
 *.log
