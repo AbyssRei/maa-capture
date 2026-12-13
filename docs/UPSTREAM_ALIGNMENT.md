@@ -1,5 +1,7 @@
 # 上游基线更新与截图差异
 
+本文保留 2026-11-08 的重写基线与几何对照。2026-11-23 的 [主线复核](UPSTREAM_CURRENT_BASELINE.md) 对照 `86853d16`，以及[逐项取舍与本轮验证](UPSTREAM_AUDIT_ACTIONS.md)；它们不把本文的历史探针当成新上游二进制结果。
+
 核对日期：2026-11-08。本次为文档审阅，不修改运行时代码，也未重跑上游或本库桌面测试。
 重写对照固定为 [MaaFramework d829851](https://github.com/MaaXYZ/MaaFramework/tree/d8298517762d9c673dd0474864e01e619bb17eb0)，
 其 `source/MaaUtils` 指向 `55be777e326db9419f45b4082e2bf2a1ed10e697`。这是核对时的 main 快照，今后的主线变化须另行审阅。
