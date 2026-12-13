@@ -27,10 +27,15 @@ C FrameHandle 独立于管理器；必须单独 FrameDestroy。
 Python 返回冻结值对象和 bytes，finally 释放原生帧。
 C++ ScreencapBase::screencap 返回 optional<CaptureFrame>，last_error 提供失败详情。
 自定义 C++ 单元只可注册到对应 custom 目标，并须返回同一来源声明。
+自定义 C 取帧回调返回失败时可填充错误：结构大小须匹配，`code` 须为已定义的非零值，`reserved` 和 `method` 须为零，
+`stage` 可为零、`CALLBACK` 或 `CAPTURE`，两个文本字段须为 NUL 结尾的 UTF-8。合法错误保留错误码、原生诊断和消息，
+阶段统一为 `CALLBACK`；未提供或不合法的错误返回 `CAPTURE_FAILED/CALLBACK`。回调成功时忽略错误输出。
 
 同一管理器须由宿主串行使用，不提供全局锁。inactive 释放资源/恢复临时窗口状态，
 重新使用须 connect；Destroy/RAII/close 负责最终释放。
-最后一次失败保留到下一次失败；读取 last_error 不清除它。
+最后一次失败保留到下一次失败；读取 last_error 不清除它。同一次操作中，回滚失败不覆盖首要错误；
+清理错误另记诊断。如果没有首要错误，清理失败本身可从 last_error 读取。清理失败后管理器断开，
+不自动重试释放或启用其他候选；要继续使用，须销毁并重建管理器。
 
 Windows 的临时样式与最小化意图由同一进程、同一已加载库实例内的 HWND 租约协调。
 不同 Manager 可以由各自宿主线程串行操作同一窗口；每个窗口独立保护状态转换。
@@ -72,8 +77,8 @@ FramePool 仍清旧队列并有界等待。显式缓存会在到帧后于原工�
 这不是旧入口的“直接返回队列最新帧”行为。未启用策略时没有后台缓存刷新。
 
 frame_id 是 Manager 的成功交付序号。sample_id 是后端成功取样序号，可在交付之间推进，
-二者都不能证明像素变化。sampled_at_ns 与既有 timestamp_ns 是库侧取样完成时间，
-复用时保持；delivered_at_ns 单独记录本次交付。时间来自单调时钟，不能当作 UTC 或游戏渲染时刻。
+二者都不能证明像素变化。sampled_at_ns 与既有 timestamp_ns 是库侧开始取样的时间（在后端读取像素之前记录，
+不含读回耗时，也不是系统或应用的合成时刻），复用时保持；delivered_at_ns 单独记录本次交付。时间来自单调时钟，不能当作 UTC 或游戏渲染时刻。
 MAA_WS_SAMPLE_NEW/REUSED 标记当前交付路径，CONNECT_PENDING 可与其组合；
 后台已取得的新样本随后通过无更新回退交付时标记 REUSED，其 sample_id 可以高于上次交付。
 session_id 是后端内部的会话代次，不用于跨 Manager 比较。
@@ -104,9 +109,11 @@ Go 应更新无键结构字面量或改用带字段名构造；这些公开 SDK/
 - `fresh_only` 要求在当前调用开始后从后端重新取样，拒绝缓存重放及调用开始前的连接首帧。`max_sample_age_ns` 按原始 `sampled_at_ns` 计算，过龄返回 `MAA_WS_STALE_FRAME`。自定义来源没有可认证的原生采样时间，创建时明确拒绝这些策略。新取样仍不证明像素变化；内容变化信息保持未知。
 - `connect_timeout_ns`、`capture_timeout_ns` 及 `first_frame_timeout_ns` 从一次调用开始形成绝对截止时间。连接首帧期限覆盖全部试用与正式首帧验证，和总连接期限取更早者，不能每个候选重置。超过期限返回 `MAA_WS_DEADLINE_EXCEEDED`。
 
-`MaaWSManagerGetCancellationHandle` 返回单独拥有的取消句柄。`MaaWSCancelRequest` 可在其他线程请求取消当前调用，
-空闲时返回 false，不污染下一次操作；返回 true 表示标记了活动调用，和已经完成的交付仍存在正常的完成竞争。
-取消返回 `MAA_WS_CANCELLED`，退出时清空待交付首帧、释放捕获资源并恢复租约；恢复失败仍保留其诊断。
+`MaaWSManagerGetCancellationHandle` 返回单独拥有的取消句柄。`MaaWSCancelRequest` 可在其他线程请求取消当前调用。
+请求只针对首次观察到的活动调用：观察时空闲，或该调用在成功标记前已结束，均返回 false，不影响下一次操作。
+返回 true 表示已标记该调用；如果交付已通过最后一次取消检查，仍可能成功。
+操作被取消时返回 `MAA_WS_CANCELLED`，退出时清空待交付首帧、释放捕获资源并恢复租约；恢复失败仍保留其诊断。
+已连接时，provider 自报 `MAA_WS_CANCELLED` 或 `MAA_WS_DEADLINE_EXCEEDED` 只表示当前帧失败，错误详情照常返回，不会仅凭错误码断开会话。实际取消或超过操作期限仍会停用会话。
 管理器销毁后句柄仍可查询（返回 false），必须单独 `MaaWSCancelHandleDestroy`。
 获取句柄/管理器调用由宿主串行执行，不得在活动调用期间并发销毁 Manager；原始 C 句柄销毁也不得和同句柄 request 并发。
 绑定提供 `Cancellation` 的独立生命周期，Rust 可克隆并发送该信号到其他线程，Go/Python/C#/Java 同步句柄关闭与请求。
@@ -117,7 +124,8 @@ Node.js 同步 FFI 会占用事件循环，取消可从原生回调或支持的�
 | DXGI `AcquireNextFrame` | 最长 20ms 短轮询，共用该次总截止时间；默认原生无更新等待仍为 2 秒 |
 | FramePool 新帧等待 | 2ms 轮询检查，总截止时间覆盖队列清理及重试 |
 | 候选切换、首帧发布、缓存/首帧交付 | 在边界检查同一取消状态及截止时间，晚到结果拒绝交付 |
-| PrintWindow、GDI、Win32 身份/布局调用、设备初始化/映射、外部 provider 回调 | 不可保证在系统调用中安全中断；返回后检查并拒绝晚到结果，再进行清理 |
+| 自定义 C provider：连接回调 → 取帧回调 | 启动取帧回调前检查取消和期限；若已取消或超时，跳过取帧与 `release_frame`，仍调用 `inactive` 回滚连接 |
+| PrintWindow、GDI、Win32 身份/布局调用、设备初始化/映射、已进入的外部 provider 回调 | 不强制中断正在执行的调用；返回后拒绝晚到结果，再进行清理 |
 
 这些是协作时限，不能宣称 PrintWindow 等调用具有硬中断上限；不终止线程，也不把测试父进程超时当作库取消能力。
 退出与恢复可能需要额外时间，优先完成状态恢复。
@@ -144,3 +152,23 @@ Go `NewManagerAdvanced`、Rust `Manager::new_advanced`；六语言均保留旧�
 
 参考 [迁移表](API_MIGRATION.md)、[平台几何](SCREEN_CAPTURE.md) 和
 [公开 C 头](../include/maa-capture/MaaWSCustomScreencap.h)。
+
+## 头文件内联图像接口（C++ 辅助，非 C ABI）
+
+`include/maa-capture/Image.hpp` 的 `mws::Image` 是随头文件内联的辅助接口，不属于公开 C ABI，
+改动它不改变 DLL 的导出名单。以下行为由 `tests/capture_contracts.cpp` 的回归约束：
+
+- **所有权**：`Image::wrap`／`wrap_borrowed` 和 `roi` 视图不拥有外部内存，也不延长其寿命；
+  调用方必须保证底层存储在最后一个视图销毁前一直有效。
+- **可读范围**：`empty()` 按声明的行距和容量判断整幅图是否可读，不包括最后一行之后的填充。
+  `rows`／`step` 等公开字段被改成超出实际存储时，`clone()`、`roi()` 等返回空图像而不是越界读取。
+- **指针迭代**：`begin<T>()`／`end<T>()` 只在图像连续存储（`step == cols * channels`）且 `sizeof(T)`
+  等于通道数时返回有效指针。带行距的 ROI 视图或类型不匹配时两者均返回 `nullptr`，
+  必须改用 `at<T>(y, x)` 或按行指针访问。
+- **填充**：`set_to` 只对不超过 4 通道的图像生效；通道数更多时不写入，图像保持原样。
+- **复制**：`copy_to` 只复制双方行列和通道数的交集，不写入目标行内逻辑边界之外的字节；
+  源和目标覆盖同一块存储时先对源做快照，结果与不重叠时相同。
+- **颜色转换**：`cvt_color` 只对已声明的转换码和 `COLOR_NONE` 有定义。`COLOR_NONE` 表示无需转换，
+  目标与源共享同一缓冲；其余未声明的取值把目标置为空图像，不会当作「无需转换」。
+
+这些规则只覆盖通用 `Image` 接口，不代表各平台后端的采样路径已被逐一验证。
