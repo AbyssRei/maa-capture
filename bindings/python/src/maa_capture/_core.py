@@ -1,6 +1,7 @@
 """ABI 2 manager. Every returned frame owns copied bytes and frozen metadata."""
 from __future__ import annotations
 import ctypes as C
+from dataclasses import dataclass
 import logging
 import threading
 from . import _ffi as F, _loader
@@ -106,36 +107,74 @@ def monitors():
     finally:
         lib.MaaWSMonitorSnapshotDestroy(snapshot)
 
+@dataclass(frozen=True)
+class CallbackFailure:
+    phase: str
+    error: BaseException
+
+
 class ScreencapCallbacks:
+    """Provider functions that may be registered with more than one Manager."""
     def __init__(self, screencap, *, connect=None, inactive=None):
-        self._pixels = None
-        def safe(fn, fallback):
+        self._screencap, self._connect, self._inactive = screencap, connect, inactive
+
+
+def _write_callback_error(out, error):
+    if isinstance(error, CaptureException):
+        out[0] = to_native(error.error, F.MaaWSError)
+        return
+    # The structured C error has fixed UTF-8 storage. Keep the full exception
+    # separately and never let formatting failure change the callback result.
+    message = str(error).replace('\0', '\\0').encode('utf-8', 'replace')
+    message = message[:255].decode('utf-8', 'ignore').encode('utf-8')
+    value = _new(F.MaaWSError)
+    value.code, value.stage = 13, 5  # CAPTURE_FAILED, CALLBACK
+    value.message = message or b'Provider capture callback raised'
+    out[0] = value
+
+
+class _RegisteredCallbacks:
+    def __init__(self, callbacks, failures):
+        pixels = None
+        def safe(phase, fn, fallback, error_out=None):
             try:
                 return fn()
-            except Exception:
-                logging.getLogger(__name__).exception("Capture callback failed")
+            except BaseException as error:
+                failures.append(CallbackFailure(phase, error))
+                if error_out:
+                    try:
+                        _write_callback_error(error_out, error)
+                    except BaseException:
+                        pass  # Native reports its default CAPTURE_FAILED.
+                try:
+                    logging.getLogger(__name__).exception('Capture callback failed (%s)', phase)
+                except BaseException:
+                    pass  # A logging handler must not throw through ctypes.
                 return fallback
         def capture(_ctx, out, error):
             def invoke():
-                frame = screencap()
+                nonlocal pixels
+                frame = callbacks._screencap()
                 if frame is None:
                     return 0
                 image = frame.image
-                self._pixels = C.create_string_buffer(image.data)
+                pixels = C.create_string_buffer(image.data)
                 native = _new(F.MaaWSFrameInput)
                 native.image = F.MaaWSImageView(C.sizeof(F.MaaWSImageView),integer(image.width,32),
-                    integer(image.height,32),integer(image.channels,32),integer(image.step),len(image.data),C.addressof(self._pixels))
+                    integer(image.height,32),integer(image.channels,32),integer(image.step),len(image.data),C.addressof(pixels))
                 native.info = to_native(frame.source,F.MaaWSFrameInfo)
                 out[0] = native
                 return 1
-            return safe(invoke,0)
+            return safe('capture', invoke, 0, error)
         def release(_ctx):
-            self._pixels = None
-        self._connect = _BOOL(lambda _: safe(lambda: bool(connect()) if connect else True,False))
-        self._capture = _CAPTURE(capture)
-        self._release = _VOID(release)
-        self._inactive = _VOID(lambda _: safe(lambda: inactive() if inactive else None,None))
-        self._native = _Callbacks(C.sizeof(_Callbacks),0,self._connect,self._capture,self._release,self._inactive)
+            nonlocal pixels
+            pixels = None
+        connect = callbacks._connect
+        inactive = callbacks._inactive
+        self.native = _Callbacks(C.sizeof(_Callbacks), 0,
+            _BOOL(lambda _: safe('connect', lambda: bool(connect()), False)) if connect is not None else _BOOL(),
+            _CAPTURE(capture), _VOID(release),
+            _VOID(lambda _: safe('inactive', inactive, None)) if inactive is not None else _VOID())
 
 class Cancellation:
     """Independent signal. request() may run beside a serial Manager call."""
@@ -171,6 +210,7 @@ class Manager:
     def __init__(self, *, target: CaptureTarget, methods: int = 0, framepool_cache: bool = False, policy: CapturePolicy | None = None):
         self._handle = None
         self._callbacks = []
+        self._callback_failures = []
         options = _new(F.MaaWSCaptureOptions)
         options.target = target_native(target)
         options.methods = integer(methods)
@@ -202,13 +242,28 @@ class Manager:
             raise RuntimeError("Manager is closed")
         return self._handle
     def register_custom_unit(self, source_key, callbacks, *, scope=None, valid_fields=0):
+        handle = self._require_handle()
         scope = self.target.scope if scope is None and isinstance(self.target,CustomTarget) else scope
-        ok = self._lib.MaaWSManagerRegisterCustomUnit(self._require_handle(),text(source_key,512),integer(scope,32),integer(valid_fields,32),C.byref(callbacks._native),None)
-        if ok:
-            self._callbacks.append(callbacks)
-        return bool(ok)
+        key, scope, valid = text(source_key,512), integer(scope,32), integer(valid_fields,32)
+        registration = _RegisteredCallbacks(callbacks, self._callback_failures)
+        self._callbacks.append(registration)
+        if self._lib.MaaWSManagerRegisterCustomUnit(handle,key,scope,valid,C.byref(registration.native),None):
+            return True
+        self._callbacks.pop()
+        return False
+    def last_callback_errors(self):
+        """Original exceptions from the most recent callback-running operation."""
+        return tuple(self._callback_failures)
+    def _raise_callback_interrupt(self):
+        for failure in self._callback_failures:
+            if not isinstance(failure.error, Exception):
+                raise failure.error
     def connect(self):
-        return bool(self._lib.MaaWSManagerConnect(self._require_handle()))
+        handle = self._require_handle()
+        self._callback_failures.clear()
+        ok = self._lib.MaaWSManagerConnect(handle)
+        self._raise_callback_interrupt()
+        return bool(ok)
     def cancellation_handle(self):
         if not self._lib.MaaWSGetApiFeatures() & 128:
             raise RuntimeError("Native library does not support cancellation")
@@ -221,10 +276,14 @@ class Manager:
             raise RuntimeError("Last error query failed")
         return from_native(e,CaptureError)
     def screencap(self):
+        handle = self._require_handle()
+        self._callback_failures.clear()
         frame = C.c_void_p()
-        if not self._lib.MaaWSManagerScreencap(self._require_handle(),C.byref(frame)):
-            return None
         try:
+            ok = self._lib.MaaWSManagerScreencap(handle,C.byref(frame))
+            self._raise_callback_interrupt()
+            if not ok:
+                return None
             image,info = _new(F.MaaWSImageView),_new(F.MaaWSFrameInfo)
             if not self._lib.MaaWSFrameGetImage(frame,C.byref(image)) or not self._lib.MaaWSFrameGetInfo(frame,C.byref(info)):
                 raise RuntimeError("Invalid native frame")
@@ -234,28 +293,39 @@ class Manager:
                     raise RuntimeError("Invalid native sample metadata")
             return CaptureFrame(Image(image.width,image.height,image.channels,image.step,C.string_at(image.data,image.data_size)),from_native(info,SourceInfo),from_native(sample,FrameSampleInfo))
         finally:
-            self._lib.MaaWSFrameDestroy(frame)
+            if frame:
+                self._lib.MaaWSFrameDestroy(frame)
     def selected_unit_name(self):
         value = self._lib.MaaWSManagerSelectedUnitName(self._require_handle())
         return value.decode("utf-8") if value else None
     def inactive(self):
-        self._lib.MaaWSManagerInactive(self._require_handle())
-    def close(self):
+        handle = self._require_handle()
+        self._callback_failures.clear()
+        self._lib.MaaWSManagerInactive(handle)
+        self._raise_callback_interrupt()
+    def _close_native(self):
         handle = getattr(self,"_handle",None)
-        if handle:
-            self._handle = None
-            try:
-                self._lib.MaaWSManagerDestroy(handle)
-            finally:
-                self._callbacks.clear()
+        if not handle:
+            return False
+        self._callback_failures.clear()
+        self._handle = None
+        try:
+            self._lib.MaaWSManagerDestroy(handle)
+        finally:
+            self._callbacks.clear()
+        return True
+    def close(self):
+        if self._close_native():
+            self._raise_callback_interrupt()
     def __enter__(self):
         self._require_handle()
         return self
-    def __exit__(self,*args):
-        self.close()
+    def __exit__(self,exc_type,exc,tb):
+        if self._close_native() and exc_type is None:
+            self._raise_callback_interrupt()
         return False
     def __del__(self):
         try:
-            self.close()
-        except Exception:
+            self._close_native()
+        except BaseException:
             pass

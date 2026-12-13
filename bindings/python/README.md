@@ -40,7 +40,9 @@ with Manager(target=CustomTarget("example")) as manager:
     frame = manager.screencap()
 ```
 
-回调异常转换为失败并记录日志。像素在回调释放前复制；返回帧与来源元数据可独立保留。
+回调异常转换为失败并记录日志，可用 `last_callback_errors()` 读取原始异常和阶段。
+`KeyboardInterrupt`、`SystemExit` 等在原生调用与清理结束后重抛；上下文管理器不会用清理异常覆盖代码块已抛出的异常。
+同一个 `ScreencapCallbacks` 可注册给不同 Manager；各注册独立持有像素缓冲，绑定返回的帧与来源元数据可独立保留。
 `close()` 可重复，关闭后操作抛 RuntimeError；`inactive()` 释放当前资源，再次使用须 connect。
 
 `set_lib_path(path)` / `MAA_WS_LIB` 指定文件或目录；`lib_path()` 报告已知实际路径，

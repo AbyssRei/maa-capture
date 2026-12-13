@@ -102,11 +102,44 @@ func ProviderFrame(key string, data []byte, width, height, channels uint32, step
 }
 
 type Manager struct {
-	api     map[string]*syscall.LazyProc
-	handle  uintptr
-	scope   uint32
-	release []func()
+	api            map[string]*syscall.LazyProc
+	handle         uintptr
+	scope          uint32
+	release        []func()
+	callbackMutex  sync.Mutex
+	callbackErrors []CallbackFailure
 }
+
+// CallbackFailure describes a recovered provider callback panic.
+type CallbackFailure struct {
+	Phase string
+	Value any
+}
+
+// CallbackErrors returns a snapshot without consuming the diagnostics.
+func (m *Manager) CallbackErrors() []CallbackFailure {
+	m.callbackMutex.Lock()
+	defer m.callbackMutex.Unlock()
+	return append([]CallbackFailure(nil), m.callbackErrors...)
+}
+func (m *Manager) resetCallbackErrors() {
+	m.callbackMutex.Lock()
+	m.callbackErrors = nil
+	m.callbackMutex.Unlock()
+}
+func (m *Manager) recordCallbackError(phase string, value any) {
+	m.callbackMutex.Lock()
+	m.callbackErrors = append(m.callbackErrors, CallbackFailure{Phase: phase, Value: value})
+	m.callbackMutex.Unlock()
+}
+
+// RegistrationError preserves the native provider registration diagnostic.
+type RegistrationError struct{ Native MaaWSError }
+
+func (e *RegistrationError) Error() string {
+	return fmt.Sprintf("provider registration failed (code=%d stage=%d method=%d native=%d domain=%s): %s", e.Native.Code, e.Native.Stage, e.Native.Method, e.Native.Native_code, strings.TrimRight(string(e.Native.Native_domain[:]), "\x00"), strings.TrimRight(string(e.Native.Message[:]), "\x00"))
+}
+
 type CapturePolicy struct {
 	Flags, MaxSampleAgeNs, ConnectTimeoutNs, CaptureTimeoutNs, FirstFrameTimeoutNs uint64
 }
@@ -218,15 +251,21 @@ func (m *Manager) require() uintptr {
 	}
 	return m.handle
 }
-func (m *Manager) Connect() bool { return m.call("MaaWSManagerConnect", m.require())&0xff != 0 }
+func (m *Manager) Connect() bool {
+	h := m.require()
+	m.resetCallbackErrors()
+	return m.call("MaaWSManagerConnect", h)&0xff != 0
+}
 func (m *Manager) LastError() MaaWSError {
 	e := MaaWSError{Struct_size: uint32(unsafe.Sizeof(MaaWSError{}))}
 	m.call("MaaWSManagerGetLastError", m.require(), uintptr(unsafe.Pointer(&e)))
 	return e
 }
 func (m *Manager) Screencap() (*CaptureFrame, error) {
+	h := m.require()
+	m.resetCallbackErrors()
 	var f uintptr
-	if m.call("MaaWSManagerScreencap", m.require(), uintptr(unsafe.Pointer(&f)))&0xff == 0 {
+	if m.call("MaaWSManagerScreencap", h, uintptr(unsafe.Pointer(&f)))&0xff == 0 {
 		return nil, errors.New("capture failed; inspect LastError")
 	}
 	defer m.call("MaaWSFrameDestroy", f)
@@ -245,9 +284,14 @@ func (m *Manager) Screencap() (*CaptureFrame, error) {
 	}
 	return &CaptureFrame{pixels, i.Width, i.Height, i.Channels, i.Step, info, sample}, nil
 }
-func (m *Manager) Inactive() { m.call("MaaWSManagerInactive", m.require()) }
+func (m *Manager) Inactive() {
+	h := m.require()
+	m.resetCallbackErrors()
+	m.call("MaaWSManagerInactive", h)
+}
 func (m *Manager) Close() {
 	if m.handle != 0 {
+		m.resetCallbackErrors()
 		m.call("MaaWSManagerDestroy", m.handle)
 		m.handle = 0
 		for _, f := range m.release {

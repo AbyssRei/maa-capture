@@ -6,6 +6,9 @@ use std::ptr;
 use std::mem::size_of;
 use std::panic::{catch_unwind,AssertUnwindSafe};
 use std::sync::Arc;
+use std::any::Any;
+use std::cell::{Ref,RefCell};
+use std::rc::Rc;
 #[link(name="maa-capture")]
 unsafe extern "C" {
     fn MaaWSGetAbiVersion()->u32;
@@ -80,7 +83,10 @@ impl CaptureFrame {
 }
 #[repr(C)]
 struct Callbacks {size:u32,reserved:u32,connect:Option<unsafe extern "C" fn(*mut c_void)->u8>,capture:unsafe extern "C" fn(*mut c_void,*mut MaaWSFrameInput,*mut MaaWSError)->u8,release:unsafe extern "C" fn(*mut c_void),inactive:unsafe extern "C" fn(*mut c_void)}
-struct Provider {capture:Box<dyn FnMut()->Option<CaptureFrame>>,frame:Option<CaptureFrame>,inactive:Box<dyn FnMut()>}
+/// An original Rust panic raised by a provider callback during the last operation.
+pub struct CallbackFailure {pub phase:&'static str,pub payload:Box<dyn Any+Send>}
+type CallbackErrors=Rc<RefCell<Vec<CallbackFailure>>>;
+struct Provider {capture:Box<dyn FnMut()->Option<CaptureFrame>>,frame:Option<CaptureFrame>,inactive:Box<dyn FnMut()>,errors:CallbackErrors}
 unsafe extern "C" fn capture(ctx:*mut c_void,out:*mut MaaWSFrameInput,_error:*mut MaaWSError)->u8 {
     catch_unwind(AssertUnwindSafe(||{
         let p=unsafe{&mut *(ctx as *mut Provider)};p.frame=(p.capture)();
@@ -89,11 +95,11 @@ unsafe extern "C" fn capture(ctx:*mut c_void,out:*mut MaaWSFrameInput,_error:*mu
             input.image=MaaWSImageView{struct_size:size_of::<MaaWSImageView>() as u32,width:f.width,height:f.height,channels:f.channels,step:f.step,data_size:f.data.len() as u64,data:f.data.as_ptr() as *const c_void};
             input.info=f.source;unsafe{*out=input};1
         }else{0}
-    })).unwrap_or(0)
+    })).unwrap_or_else(|payload|{unsafe{(&*(ctx as *mut Provider)).errors.borrow_mut().push(CallbackFailure{phase:"capture",payload})};0})
 }
 unsafe extern "C" fn release(ctx:*mut c_void){unsafe{(*(ctx as *mut Provider)).frame=None;}}
-unsafe extern "C" fn inactive(ctx:*mut c_void){let _=catch_unwind(AssertUnwindSafe(||unsafe{((*(ctx as *mut Provider)).inactive)()}));}
-pub struct Manager {handle:*mut c_void,scope:u32,providers:Vec<Box<Provider>>,sample_query:Option<SampleQuery>,features:u64}
+unsafe extern "C" fn inactive(ctx:*mut c_void){if let Err(payload)=catch_unwind(AssertUnwindSafe(||unsafe{((*(ctx as *mut Provider)).inactive)()})){unsafe{(&*(ctx as *mut Provider)).errors.borrow_mut().push(CallbackFailure{phase:"inactive",payload})};}}
+pub struct Manager {handle:*mut c_void,scope:u32,providers:Vec<Box<Provider>>,sample_query:Option<SampleQuery>,features:u64,callback_errors:CallbackErrors}
 impl Manager {
     pub fn new(target:Target,methods:u64)->Result<Self,String>{
         Self::new_with_policy(target,methods,false)
@@ -130,10 +136,12 @@ impl Manager {
             unsafe{create(&options,&policy,&mut e)}
         }else{unsafe{MaaWSManagerCreate(&options,&mut e)}};
         if h.is_null(){return Err(String::from_utf8_lossy(&e.message).trim_end_matches('\0').into());}
-        Ok(Self{handle:h,scope,providers:Vec::new(),sample_query,features})
+        Ok(Self{handle:h,scope,providers:Vec::new(),sample_query,features,callback_errors:Rc::new(RefCell::new(Vec::new()))})
     }
     fn require(&self)->*mut c_void{assert!(!self.handle.is_null(),"Manager is closed");self.handle}
-    pub fn connect(&mut self)->bool{unsafe{MaaWSManagerConnect(self.require())!=0}}
+    /// Callback panics from the most recent connect, screencap, inactive or first close.
+    pub fn last_callback_errors(&self)->Ref<'_,[CallbackFailure]>{Ref::map(self.callback_errors.borrow(),|errors|errors.as_slice())}
+    pub fn connect(&mut self)->bool{self.callback_errors.borrow_mut().clear();unsafe{MaaWSManagerConnect(self.require())!=0}}
     pub fn cancellation_handle(&self)->Result<Cancellation,String>{
         if self.features&128==0{return Err("Native library does not support cancellation".into());}
         let get=extension(b"MaaWSManagerGetCancellationHandle\0");let request=extension(b"MaaWSCancelRequest\0");let free=extension(b"MaaWSCancelHandleDestroy\0");
@@ -144,12 +152,13 @@ impl Manager {
     }
     pub fn register_custom(&mut self,key:&str,callback:impl FnMut()->Option<CaptureFrame>+'static,stop:impl FnMut()+'static)->Result<bool,String>{
         let key=CString::new(key).map_err(|e|e.to_string())?;
-        let mut p=Box::new(Provider{capture:Box::new(callback),frame:None,inactive:Box::new(stop)});
+        let mut p=Box::new(Provider{capture:Box::new(callback),frame:None,inactive:Box::new(stop),errors:self.callback_errors.clone()});
         let callbacks=Callbacks{size:size_of::<Callbacks>() as u32,reserved:0,connect:None,capture,release,inactive};
         let ok=unsafe{MaaWSManagerRegisterCustomUnit(self.require(),key.as_ptr(),self.scope,0,&callbacks,(&mut *p) as *mut Provider as *mut c_void)!=0};
         if ok{self.providers.push(p);}Ok(ok)
     }
     pub fn screencap(&mut self)->Option<CaptureFrame>{
+        self.callback_errors.borrow_mut().clear();
         let mut f=ptr::null_mut();if unsafe{MaaWSManagerScreencap(self.require(),&mut f)}==0{return None;}
         struct Frame(*mut c_void);impl Drop for Frame{fn drop(&mut self){unsafe{MaaWSFrameDestroy(self.0)}}}
         let guard=Frame(f);let mut i:MaaWSImageView=zero();i.struct_size=size_of::<MaaWSImageView>() as u32;
@@ -162,7 +171,7 @@ impl Manager {
         Some(CaptureFrame{data,width:i.width,height:i.height,channels:i.channels,step:i.step,source,sample})
     }
     pub fn last_error(&self)->MaaWSError{let mut e:MaaWSError=zero();e.struct_size=size_of::<MaaWSError>() as u32;unsafe{MaaWSManagerGetLastError(self.require(),&mut e)};e}
-    pub fn inactive(&mut self){unsafe{MaaWSManagerInactive(self.require())}}
-    pub fn close(&mut self){if !self.handle.is_null(){unsafe{MaaWSManagerDestroy(self.handle)};self.handle=ptr::null_mut();self.providers.clear();}}
+    pub fn inactive(&mut self){self.callback_errors.borrow_mut().clear();unsafe{MaaWSManagerInactive(self.require())}}
+    pub fn close(&mut self){if !self.handle.is_null(){self.callback_errors.borrow_mut().clear();unsafe{MaaWSManagerDestroy(self.handle)};self.handle=ptr::null_mut();self.providers.clear();}}
 }
 impl Drop for Manager{fn drop(&mut self){self.close();}}

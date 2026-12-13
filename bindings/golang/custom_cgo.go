@@ -7,9 +7,9 @@ package maa_capture
 #include <stdlib.h>
 #include <string.h>
 #include "maa-capture/MaaWSCustomScreencap.h"
-extern MaaWSBool mwsGoCapture(uintptr_t, MaaWSFrameInput*);
-extern void mwsGoRelease(uintptr_t);
-extern void mwsGoInactive(uintptr_t);
+extern __declspec(dllexport) MaaWSBool mwsGoCapture(uintptr_t, MaaWSFrameInput*);
+extern __declspec(dllexport) void mwsGoRelease(uintptr_t);
+extern __declspec(dllexport) void mwsGoInactive(uintptr_t);
 static MaaWSBool mws_capture(void* ctx, MaaWSFrameInput* input, MaaWSError* error) { return mwsGoCapture((uintptr_t)ctx,input); }
 static void mws_release(void* ctx) { mwsGoRelease((uintptr_t)ctx); }
 static void mws_inactive(void* ctx) { mwsGoInactive((uintptr_t)ctx); }
@@ -26,6 +26,7 @@ import (
 )
 
 type callbackState struct {
+	manager  *Manager
 	capture  func() *CaptureFrame
 	inactive func()
 	pixels   unsafe.Pointer
@@ -33,12 +34,13 @@ type callbackState struct {
 
 //export mwsGoCapture
 func mwsGoCapture(token C.uintptr_t, input *C.MaaWSFrameInput) (result C.MaaWSBool) {
+	state := cgo.Handle(token).Value().(*callbackState)
 	defer func() {
-		if recover() != nil {
+		if v := recover(); v != nil {
+			state.manager.recordCallbackError("capture", v)
 			result = 0
 		}
 	}()
-	state := cgo.Handle(token).Value().(*callbackState)
 	f := state.capture()
 	if f == nil {
 		return 0
@@ -66,8 +68,12 @@ func mwsGoRelease(token C.uintptr_t) {
 
 //export mwsGoInactive
 func mwsGoInactive(token C.uintptr_t) {
-	defer func() { recover() }()
 	state := cgo.Handle(token).Value().(*callbackState)
+	defer func() {
+		if v := recover(); v != nil {
+			state.manager.recordCallbackError("inactive", v)
+		}
+	}()
 	if state.inactive != nil {
 		state.inactive()
 	}
@@ -83,15 +89,22 @@ func (m *Manager) RegisterCustomUnit(key string, capture func() *CaptureFrame, i
 	if e := Text(bytes, key); e != nil {
 		return e
 	}
-	state := &callbackState{capture: capture, inactive: inactive}
+	h := m.require()
+	state := &callbackState{manager: m, capture: capture, inactive: inactive}
 	token := cgo.NewHandle(state)
+	owned := false
+	defer func() {
+		if !owned {
+			token.Delete()
+		}
+	}()
 	cb := C.mws_callbacks()
-	ok := m.call("MaaWSManagerRegisterCustomUnit", m.require(), uintptr(unsafe.Pointer(&bytes[0])), uintptr(m.scope), 0, uintptr(unsafe.Pointer(&cb)), uintptr(token)) & 0xff
+	ok := m.call("MaaWSManagerRegisterCustomUnit", h, uintptr(unsafe.Pointer(&bytes[0])), uintptr(m.scope), 0, uintptr(unsafe.Pointer(&cb)), uintptr(token)) & 0xff
 	runtime.KeepAlive(bytes)
 	if ok == 0 {
-		token.Delete()
-		return fmt.Errorf("provider registration failed")
+		return &RegistrationError{Native: m.LastError()}
 	}
 	m.release = append(m.release, func() { mwsGoRelease(C.uintptr_t(token)); token.Delete() })
+	owned = true
 	return nil
 }

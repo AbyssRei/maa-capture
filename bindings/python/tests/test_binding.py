@@ -2,14 +2,16 @@
 from __future__ import annotations
 import ctypes as C
 from dataclasses import FrozenInstanceError, replace
+import gc
 import sys
 import unittest
 import threading
 import time
-from unittest.mock import Mock
+import weakref
+from unittest.mock import Mock, patch
 from maa_capture import *
 from maa_capture import __version__
-from maa_capture import _loader, _ffi as F
+from maa_capture import _core, _loader, _ffi as F
 from maa_capture._types import to_native
 
 class BindingTests(unittest.TestCase):
@@ -83,6 +85,159 @@ class BindingTests(unittest.TestCase):
             self.assertTrue(m.register_custom_unit("test",ScreencapCallbacks(fail)))
             with self.assertLogs("maa_capture._core",level="ERROR"):
                 self.assertFalse(m.connect())
+
+    def test_shared_provider_keeps_each_pixels_buffer_until_its_release(self):
+        ready, resume = threading.Event(), threading.Event()
+        outcome = {}
+        allocate = C.create_string_buffer
+        def allocate_pixels(data):
+            pixels = allocate(data)
+            if threading.current_thread() is worker:
+                outcome['pixels'] = weakref.ref(pixels)
+            return pixels
+
+        # Pause publication after writing A's native output, before native can
+        # copy it. Keep only a weakref and return failure if ownership was lost.
+        def capture_type(fn):
+            @_core_capture
+            def paused(ctx, out, error):
+                result = fn(ctx, out, error)
+                if threading.current_thread() is worker:
+                    outcome['result'] = result
+                    ready.set()
+                    if not resume.wait(5) or outcome['pixels']() is None:
+                        return 0
+                return result
+            return paused
+
+        _core_capture = _core._CAPTURE
+        with Manager(target=CustomTarget('test')) as a, Manager(target=CustomTarget('test')) as b:
+            worker = threading.Thread(target=lambda: outcome.update(connected=a.connect()))
+            with patch.object(_core, '_CAPTURE', capture_type), patch.object(C, 'create_string_buffer', allocate_pixels):
+                callbacks = ScreencapCallbacks(self.frame)
+                self.assertTrue(a.register_custom_unit('test', callbacks))
+                self.assertTrue(b.register_custom_unit('test', callbacks))
+                worker.start()
+                try:
+                    self.assertTrue(ready.wait(5))
+                    self.assertEqual(outcome['result'], 1)
+                    self.assertTrue(b.connect(), b.last_error())
+                    self.assertEqual(b.screencap().image.data[0], 10)
+                    self.assertIsNotNone(outcome['pixels'](), 'Manager B released Manager A’s buffer')
+                finally:
+                    resume.set()
+                    worker.join(5)
+                self.assertFalse(worker.is_alive())
+                self.assertTrue(outcome['connected'])
+                self.assertEqual(a.screencap().image.data[0], 10)
+                self.assertIsNone(outcome['pixels'](), 'Manager A did not release its own buffer')
+
+    def test_callback_failures_are_available_after_native_cleanup(self):
+        class BrokenMessage(RuntimeError):
+            def __str__(self):
+                raise RuntimeError('broken formatting')
+
+        for phase, fault in [('capture', RuntimeError('capture')), ('capture', BrokenMessage()),
+                             ('capture', KeyboardInterrupt('interrupt')), ('connect', SystemExit(23))]:
+            with self.subTest(phase=phase, exception=type(fault)):
+                stop = ValueError('stop after failure')
+                calls = []
+                def connect():
+                    if phase == 'connect':
+                        raise fault
+                    return True
+                def capture():
+                    calls.append('capture')
+                    raise fault
+                def inactive():
+                    calls.append('inactive')
+                    raise stop
+                with Manager(target=CustomTarget('test')) as m:
+                    self.assertTrue(m.register_custom_unit('test', ScreencapCallbacks(capture, connect=connect, inactive=inactive)))
+                    with patch.object(sys, 'unraisablehook') as unraisable, self.assertLogs('maa_capture._core'):
+                        if isinstance(fault, Exception):
+                            self.assertFalse(m.connect())
+                        else:
+                            with self.assertRaises(type(fault)) as raised:
+                                m.connect()
+                            self.assertIs(raised.exception, fault)
+                        unraisable.assert_not_called()
+                    self.assertEqual(calls, ['capture', 'inactive'] if phase == 'capture' else ['inactive'])
+                    self.assertEqual(m.last_error().code, 13)
+                    if isinstance(fault, RuntimeError) and type(fault) is RuntimeError:
+                        self.assertEqual(m.last_error().message, 'capture')
+                    reports = m.last_callback_errors()
+                    self.assertEqual([e.phase for e in reports], [phase, 'inactive'])
+                    self.assertIs(reports[0].error, fault)
+                    self.assertIs(reports[1].error, stop)
+
+    def test_capture_callback_preserves_structured_error(self):
+        detail = CaptureError(code=10, stage=4, native_code=1234, native_domain='test', message='permission 雪')
+        fault = CaptureException(detail)
+        frame = self.frame()
+        fail = False
+        def capture():
+            if fail:
+                raise fault
+            return frame
+        with Manager(target=CustomTarget('test')) as m:
+            self.assertTrue(m.register_custom_unit('test', ScreencapCallbacks(capture)))
+            self.assertTrue(m.connect())
+            self.assertIsNotNone(m.screencap())  # consume the pending connection frame
+            fail = True
+            with self.assertLogs('maa_capture._core'):
+                self.assertIsNone(m.screencap())
+            self.assertEqual(m.last_error(), replace(detail, stage=5))
+            self.assertIs(m.last_callback_errors()[0].error, fault)
+            fail = False
+            self.assertEqual(m.screencap().image.data, frame.image.data[:3]+frame.image.data[4:7])
+            self.assertEqual(m.last_callback_errors(), ())
+
+    def test_explicit_inactive_and_close_rethrow_interrupt_after_cleanup(self):
+        fault = KeyboardInterrupt('stop')
+        def stop():
+            raise fault
+        m = Manager(target=CustomTarget('test'))
+        try:
+            self.assertTrue(m.register_custom_unit('test', ScreencapCallbacks(self.frame, inactive=stop)))
+            self.assertTrue(m.connect())
+            with self.assertLogs('maa_capture._core'), self.assertRaises(KeyboardInterrupt) as inactive:
+                m.inactive()
+            self.assertIs(inactive.exception, fault)
+            self.assertTrue(m.connect())
+            self.assertEqual(m.last_callback_errors(), ())
+            with self.assertLogs('maa_capture._core'), self.assertRaises(KeyboardInterrupt) as closing:
+                m.close()
+            self.assertIs(closing.exception, fault)
+            self.assertTrue(m.closed)
+            m.close()
+            self.assertIs(m.last_callback_errors()[0].error, fault)
+        finally:
+            m.close()
+
+    def test_callback_registration_owns_only_the_accepted_provider(self):
+        class Provider:
+            def __call__(self):
+                return BindingTests().frame()
+        with Manager(target=CustomTarget('test')) as m:
+            accepted, rejected = Provider(), Provider()
+            keep, discard = weakref.ref(accepted), weakref.ref(rejected)
+            self.assertFalse(m.register_custom_unit('wrong', ScreencapCallbacks(rejected)))
+            self.assertEqual(m.last_error().code, 7)
+            self.assertTrue(m.register_custom_unit('test', ScreencapCallbacks(accepted)))
+            self.assertFalse(m.register_custom_unit('test', ScreencapCallbacks(rejected)))
+            self.assertEqual(m.last_error().code, 7)
+            del accepted, rejected
+            gc.collect()
+            self.assertIsNotNone(keep())
+            self.assertIsNone(discard())
+            self.assertTrue(m.connect())
+            frame = m.screencap()
+        m.close()
+        gc.collect()
+        self.assertIsNone(keep())
+        self.assertEqual(frame.image.data[0], 10)
+
     def test_invalid_provider_mapping(self):
         frame=self.frame()
         invalid=replace(frame,source=replace(frame.source,valid_fields=4,scale_x=float("nan"),scale_y=1.0))

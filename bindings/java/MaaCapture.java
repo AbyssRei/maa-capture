@@ -69,7 +69,10 @@ public final class MaaCapture extends NativeTypes {
         var source=sized(new MaaWSFrameInfo());source.target_type=5;source.scope=scope;source.source_key=text(key,512);
         return new CaptureFrame(data.clone(),width,height,channels,step,source);
     }
+    public record CallbackFailure(String phase, Throwable error) {}
     public static final class Manager implements AutoCloseable {
+        private final List<CallbackFailure> callbackErrors=Collections.synchronizedList(new ArrayList<>());
+        public List<CallbackFailure> lastCallbackErrors(){synchronized(callbackErrors){return List.copyOf(callbackErrors);}}
         private final Api api;
         private Pointer handle;
         private final int scope;
@@ -103,7 +106,7 @@ public final class MaaCapture extends NativeTypes {
             if(handle==null)throw new IllegalArgumentException(text(e.message));
         }
         private Pointer require(){if(handle==null)throw new IllegalStateException("Manager is closed");return handle;}
-        public boolean connect(){return api.MaaWSManagerConnect(require())!=0;}
+        public boolean connect(){var h=require();callbackErrors.clear();return api.MaaWSManagerConnect(h)!=0;}
         public Cancellation cancellationHandle(){if((features&128)==0)throw new UnsupportedOperationException("Native library does not support cancellation");return new Cancellation(api,api.MaaWSManagerGetCancellationHandle(require()));}
         public MaaWSError lastError(){var e=sized(new MaaWSError());api.MaaWSManagerGetLastError(require(),e);return e;}
         public boolean registerCustomUnit(String key,Supplier<CaptureFrame> provider,Runnable stop){
@@ -115,14 +118,14 @@ public final class MaaCapture extends NativeTypes {
                     var input=new MaaWSFrameInput(out);input.image=sized(new MaaWSImageView());input.image.width=f.width;input.image.height=f.height;
                     input.image.channels=f.channels;input.image.step=f.step;input.image.data_size=f.data.length;input.image.data=pixels[0];input.info=f.source;
                     input.write();return 1;
-                }catch(Throwable error){return 0;}
+                }catch(Throwable error){callbackErrors.add(new CallbackFailure("capture",error));return 0;}
             };
             cb.release_frame=ctx->{if(pixels[0]!=null){pixels[0].close();pixels[0]=null;}};
-            cb.inactive=ctx->{try{if(stop!=null)stop.run();}catch(Throwable error){}};
+            cb.inactive=ctx->{try{if(stop!=null)stop.run();}catch(Throwable error){callbackErrors.add(new CallbackFailure("inactive",error));}};
             boolean ok=api.MaaWSManagerRegisterCustomUnit(require(),key,scope,0,cb,null)!=0;if(ok)callbacks.add(cb);return ok;
         }
         public CaptureFrame screencap(){
-            var ref=new PointerByReference();if(api.MaaWSManagerScreencap(require(),ref)==0)return null;
+            var h=require();callbackErrors.clear();var ref=new PointerByReference();if(api.MaaWSManagerScreencap(h,ref)==0)return null;
             Pointer f=ref.getValue();
             try {
                 var i=sized(new MaaWSImageView());var source=sized(new MaaWSFrameInfo());
@@ -132,7 +135,7 @@ public final class MaaCapture extends NativeTypes {
                 return new CaptureFrame(i.data.getByteArray(0,Math.toIntExact(i.data_size)),i.width,i.height,i.channels,i.step,source,sample);
             }finally{api.MaaWSFrameDestroy(f);}
         }
-        public void inactive(){api.MaaWSManagerInactive(require());}
-        public void close(){if(handle!=null){api.MaaWSManagerDestroy(handle);handle=null;callbacks.clear();}}
+        public void inactive(){var h=require();callbackErrors.clear();api.MaaWSManagerInactive(h);}
+        public void close(){if(handle!=null){callbackErrors.clear();api.MaaWSManagerDestroy(handle);handle=null;callbacks.clear();}}
     }
 }

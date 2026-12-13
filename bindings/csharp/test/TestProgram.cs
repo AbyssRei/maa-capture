@@ -1,7 +1,29 @@
 using System;
 using MaaCapture;
 class TestProgram {
+    static void CallbackTests() {
+        var capture=new Exception("capture sentinel");var inactive=new Exception("inactive sentinel");
+        using(var m=new Manager(CaptureTarget.Custom("test"))) {
+            if(!m.RegisterCustomUnit("test",()=>throw capture,()=>throw inactive)||m.Connect()||m.LastError().code!=13)throw new Exception("native failure changed");
+            var reports=m.LastCallbackErrors();
+            if(reports.Count!=2)throw new Exception("capture and inactive failures missing");
+            for(int i=0;i<2;i++)if(reports[i].Phase!=(i==0?"capture":"inactive")||!ReferenceEquals(reports[i].Error,i==0?capture:inactive))throw new Exception("callback identity or phase");
+            if(m.Screencap()!=null||m.LastCallbackErrors().Count!=0||reports.Count!=2)throw new Exception("reset or snapshot failed");
+            m.Inactive();if(m.LastCallbackErrors().Count!=0)throw new Exception("inactive reset failed");
+        }
+        var closeError=new Exception("close sentinel");var source=Abi.New<MaaWSFrameInfo>();source.target_type=5;source.scope=8;source.source_key=Abi.Text("test",512);
+        var manager=new Manager(CaptureTarget.Custom("test"));int stopped=0;
+        Func<CaptureFrame?> provider=()=>new CaptureFrame(new byte[]{10,20,30,255},1,1,4,4,source);
+        var weak=new WeakReference(provider);
+        if(manager.RegisterCustomUnit("wrong",provider)||!manager.RegisterCustomUnit("test",provider,()=>{stopped++;throw closeError;})||manager.RegisterCustomUnit("test",provider))throw new Exception("registration");
+        provider=null!;GC.Collect();GC.WaitForPendingFinalizers();GC.Collect();
+        if(!weak.IsAlive||!manager.Connect())throw new Exception("callback retention");
+        var frame=manager.Screencap();if(frame==null||frame.Data[0]!=10)throw new Exception("copied pixels");
+        manager.Dispose();var closeReports=manager.LastCallbackErrors();manager.Dispose();
+        if(stopped!=1||closeReports.Count!=1||closeReports[0].Phase!="inactive"||!ReferenceEquals(closeReports[0].Error,closeError)||manager.LastCallbackErrors().Count!=1||frame.Data[0]!=10)throw new Exception("close diagnostics");
+    }
     static int Main() {
+        CallbackTests();
         int stopped=0;
         bool rejected=false;try{using var invalid=new Manager(CaptureTarget.Custom("test"),0,true);}catch(NotSupportedException){rejected=true;}catch(InvalidOperationException){rejected=true;}
         if(!rejected)return 4;

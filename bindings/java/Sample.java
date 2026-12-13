@@ -10,6 +10,12 @@ public class Sample {
             if(f.sample().sample_id!=0||f.sample().sampled_at_ns!=0)throw new AssertionError("invented provider sampling");
             m.inactive();m.inactive();if(stopped[0]!=1)throw new AssertionError("cleanup");
         }
+        var failure=new IllegalStateException("provider failed");
+        try(var m=new MaaCapture.Manager(MaaCapture.customTarget("test",8),0)){
+            if(!m.registerCustomUnit("test",()->{throw failure;},null)||m.connect())throw new AssertionError("callback failure");
+            var errors=m.lastCallbackErrors();
+            if(errors.size()!=1||!errors.get(0).phase().equals("capture")||errors.get(0).error()!=failure)throw new AssertionError("callback diagnostics");
+        }
         MaaCapture.Manager advanced=null;
         try{advanced=new MaaCapture.Manager(MaaCapture.customTarget("test",8),0,false,new MaaCapture.CapturePolicy(0,0,1000000000,0,0));}catch(UnsupportedOperationException e){}
         if(advanced!=null){

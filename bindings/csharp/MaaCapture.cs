@@ -75,11 +75,17 @@ internal static class Native {
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)] internal delegate void Release(IntPtr ctx);
     [StructLayout(LayoutKind.Sequential)] internal struct Callbacks { public uint struct_size,reserved;public IntPtr connect;public Capture screencap;public Release release_frame,inactive; }
 }
+public sealed record CallbackFailure(string Phase,Exception Error);
 public sealed class Manager:IDisposable {
     private IntPtr handle;
     private readonly CaptureTarget target;
     private readonly ulong features;
     private readonly List<object> callbacks = new();
+    private readonly List<CallbackFailure> callbackErrors = new();
+    private readonly object callbackErrorGate = new();
+    private void ResetCallbackErrors(){lock(callbackErrorGate)callbackErrors.Clear();}
+    private void RecordCallbackError(string phase,Exception error){lock(callbackErrorGate)callbackErrors.Add(new CallbackFailure(phase,error));}
+    public IReadOnlyList<CallbackFailure> LastCallbackErrors(){lock(callbackErrorGate)return Array.AsReadOnly(callbackErrors.ToArray());}
     public Manager(CaptureTarget target,ulong methods=0,bool framepoolCache=false,CapturePolicy? policy=null) {
         if (!OperatingSystem.IsWindows() || RuntimeInformation.ProcessArchitecture!=Architecture.X64) throw new PlatformNotSupportedException("C# binding supports Windows x64");
         try { if(Native.MaaWSGetAbiVersion()!=2)throw new InvalidOperationException("maa-capture binding requires ABI 2"); }
@@ -102,7 +108,7 @@ public sealed class Manager:IDisposable {
         if(handle==IntPtr.Zero)throw new InvalidOperationException(Abi.Text(error.message));
     }
     private IntPtr Handle => handle!=IntPtr.Zero?handle:throw new ObjectDisposedException(nameof(Manager));
-    public bool Connect()=>Native.MaaWSManagerConnect(Handle)!=0;
+    public bool Connect(){ResetCallbackErrors();bool result=Native.MaaWSManagerConnect(Handle)!=0;GC.KeepAlive(this);return result;}
     public Cancellation CancellationHandle(){if((features&128)==0)throw new NotSupportedException("Native library does not support cancellation");return new(Native.MaaWSManagerGetCancellationHandle(Handle));}
     public static MaaWSMethodBehavior MethodBehavior(ulong method){
         if(Native.MaaWSGetAbiVersion()!=2||(Native.MaaWSGetApiFeatures()&64)==0)throw new NotSupportedException("Native library does not support method behavior queries");
@@ -121,15 +127,17 @@ public sealed class Manager:IDisposable {
                 input.image=Abi.New<MaaWSImageView>();input.image.width=frame.Width;input.image.height=frame.Height;
                 input.image.channels=frame.Channels;input.image.step=frame.Step;input.image.data_size=(ulong)frame.Data.Length;input.image.data=pin.AddrOfPinnedObject();
                 Marshal.StructureToPtr(input,output,false);return 1;
-            } catch {return 0;}
+            } catch (Exception e) {try{RecordCallbackError("capture",e);}catch{}return 0;}
         };
-        Native.Release stop=_=>{try{inactive?.Invoke();}catch{}};
+        Native.Release stop=_=>{try{inactive?.Invoke();}catch(Exception e){try{RecordCallbackError("inactive",e);}catch{}}};
         var cb=new Native.Callbacks {struct_size=(uint)Marshal.SizeOf<Native.Callbacks>(),screencap=callback,release_frame=release,inactive=stop};
         bool ok=Native.MaaWSManagerRegisterCustomUnit(Handle,key,target.Value.scope,0,ref cb,IntPtr.Zero)!=0;
         if(ok)callbacks.Add(cb);return ok;
     }
     public CaptureFrame? Screencap() {
-        if(Native.MaaWSManagerScreencap(Handle,out var f)==0)return null;
+        ResetCallbackErrors();
+        var ok=Native.MaaWSManagerScreencap(Handle,out var f);GC.KeepAlive(this);
+        if(ok==0)return null;
         try {
             var i=Abi.New<MaaWSImageView>();var source=Abi.New<MaaWSFrameInfo>();
             if(Native.MaaWSFrameGetImage(f,ref i)==0||Native.MaaWSFrameGetInfo(f,ref source)==0)throw new InvalidOperationException("Invalid frame");
@@ -139,8 +147,8 @@ public sealed class Manager:IDisposable {
             return new(bytes,i.width,i.height,i.channels,i.step,source){Sample=sample};
         } finally {Native.MaaWSFrameDestroy(f);}
     }
-    public void Inactive()=>Native.MaaWSManagerInactive(Handle);
-    public void Dispose(){if(handle!=IntPtr.Zero){Native.MaaWSManagerDestroy(handle);handle=IntPtr.Zero;callbacks.Clear();}GC.SuppressFinalize(this);}
+    public void Inactive(){ResetCallbackErrors();Native.MaaWSManagerInactive(Handle);GC.KeepAlive(this);}
+    public void Dispose(){if(handle!=IntPtr.Zero){ResetCallbackErrors();Native.MaaWSManagerDestroy(handle);handle=IntPtr.Zero;callbacks.Clear();}GC.SuppressFinalize(this);}
     ~Manager(){Dispose();}
 }
 }
