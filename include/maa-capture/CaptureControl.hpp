@@ -13,16 +13,22 @@ inline uint64_t capture_clock_ns() {
 // the Manager and its providers still have one serial host caller.
 class CaptureCancellation {
 public:
-    bool request() {
+    bool request() { return request_after_load([] {}); }
+private:
+    friend class ScreencapMgr;
+    friend struct CaptureOperation;
+    friend struct CaptureCancellationTestAccess;
+    template<class OnLoad>
+    bool request_after_load(OnLoad on_load) {
         auto value = state_.load();
-        while (value) {
+        const auto epoch = value & ~uint64_t{1};
+        on_load();
+        // A failed CAS reloads the state; it must not retarget the request.
+        while (epoch && (value & ~uint64_t{1}) == epoch) {
             if (state_.compare_exchange_weak(value, value | 1)) return true;
         }
         return false;
     }
-private:
-    friend class ScreencapMgr;
-    friend struct CaptureOperation;
     std::atomic<uint64_t> state_ {0};
 };
 struct CaptureOperation {

@@ -70,13 +70,57 @@ std::shared_ptr<CaptureOperation> ScreencapMgr::begin_operation(uint32_t stage) 
 }
 void ScreencapMgr::end_operation() noexcept {
     cancellation_->state_.store(0);
-    for (auto& [name,unit] : units_) {
-        try { unit->set_operation(nullptr); }
-        catch (...) { error_ = capture_error(MAA_WS_INTERNAL_ERROR,MAA_WS_STAGE_CAPTURE,"Provider operation cleanup threw an exception"); }
+}
+bool ScreencapMgr::record_cleanup_failure(const MaaWSError& error, bool has_primary, const char* action) noexcept {
+    // A failed cleanup may leave native state live. Do not implicitly retry it
+    // or enter another session with this Manager (even with a different unit).
+    cleanup_failed_ = true;
+    if (!has_primary) error_ = error;
+    // ABI 2 has one structured error slot. A diagnostic sink must not mask either error.
+    try {
+        if (g_log_sink) {
+            std::ostringstream log;
+            log << "event=manager_cleanup_failed action=" << action << " code=" << error.code
+                << " stage=" << error.stage << " method=" << error.method << " native=" << error.native_code
+                << " domain=" << (valid_text(error.native_domain) ? error.native_domain : "")
+                << " primary_preserved=" << has_primary
+                << " message=" << (valid_text(error.message) ? error.message : "");
+            g_log_sink(LogLevel::Warn, log.str());
+        }
+    } catch (...) {}
+    return false;
+}
+bool ScreencapMgr::unbind_operation(ScreencapBase& unit, const CaptureOperation& operation, bool has_primary) noexcept {
+    try { unit.set_operation(nullptr); return true; }
+    catch (...) {
+        // Bailout skips the subsequent commit check; observe any interruption
+        // that occurred during unbinding before reporting cleanup failure.
+        if (!has_primary) has_primary = !operation.check(error_);
+        return record_cleanup_failure(
+            capture_error(MAA_WS_INTERNAL_ERROR, operation.stage, "Provider operation cleanup threw an exception"),
+            has_primary, "unbind");
     }
 }
+bool ScreencapMgr::release_unit(ScreencapBase& unit, uint32_t stage, bool has_primary) noexcept {
+    try {
+        if (unit.release_resources()) return true;
+        const auto error = unit.last_error();
+        return record_cleanup_failure(error.code ? error : capture_error(MAA_WS_INTERNAL_ERROR, stage, "Provider resource cleanup failed"),
+                                      has_primary, "release");
+    } catch (...) {
+        return record_cleanup_failure(capture_error(MAA_WS_INTERNAL_ERROR, stage, "Provider resource cleanup threw an exception"),
+                                      has_primary, "release");
+    }
+}
+bool ScreencapMgr::stop_selected(uint32_t stage, bool has_primary) noexcept {
+    pending_frame_.reset();
+    connected_ = false;
+    selected_unit_name_.clear();
+    auto unit = std::move(selected_);
+    return !unit || release_unit(*unit, stage, has_primary);
+}
 bool ScreencapMgr::register_unit(std::string key, uint32_t scope, uint32_t valid_fields, std::shared_ptr<ScreencapBase> unit) {
-    if (connected_ || active_) return fail(capture_error(MAA_WS_INVALID_STATE, MAA_WS_STAGE_CREATE, "Cannot register after connection"));
+    if (connected_ || cleanup_failed_) return fail(capture_error(MAA_WS_INVALID_STATE, MAA_WS_STAGE_CREATE, "Cannot register on a connected Manager or after failed cleanup"));
     if (options_.target.type != MAA_WS_TARGET_CUSTOM || key != options_.target.source_key || scope != target_scope(options_.target) ||
         !unit || units_.contains(key) || (valid_fields & ~31u))
         return fail(capture_error(MAA_WS_SOURCE_MISMATCH, MAA_WS_STAGE_CREATE, "Provider must match the custom target and declared scope"));
@@ -143,115 +187,181 @@ void ScreencapMgr::build_builtin_units() {
 #endif
 #endif
 }
+// An attempt owns only the candidate it enters, from preparation to rollback
+// or selection. The selected session is transferred to the Manager at commit.
+struct ScreencapMgr::CandidateAttempt {
+    static constexpr auto stage = MAA_WS_STAGE_CONNECT;
+
+    ScreencapMgr& manager;
+    const std::shared_ptr<ScreencapBase>& unit;
+    const CaptureOperation& operation;
+    bool binding_attempted = false;
+    bool finished = false;
+
+    CandidateAttempt(ScreencapMgr& manager, const std::shared_ptr<ScreencapBase>& unit, const CaptureOperation& operation)
+        : manager(manager), unit(unit), operation(operation) {}
+    CandidateAttempt(const CandidateAttempt&) = delete;
+    CandidateAttempt& operator=(const CandidateAttempt&) = delete;
+    ~CandidateAttempt() { rollback(true); }
+
+    bool unbind(bool has_primary) noexcept {
+        return !std::exchange(binding_attempted, false) || manager.unbind_operation(*unit, operation, has_primary);
+    }
+
+    bool rollback(bool has_primary) noexcept {
+        if (std::exchange(finished, true)) return true;
+        const bool unbound = unbind(has_primary);
+        // A failed unbind already set a primary error if there was none.
+        const bool released = manager.release_unit(*unit, stage, has_primary || !unbound);
+        return unbound && released;
+    }
+
+    void commit(std::string&& name, CaptureFrame&& frame) noexcept {
+        manager.selected_ = unit;
+        manager.selected_unit_name_ = std::move(name);
+        manager.pending_frame_ = std::move(frame);
+        manager.connected_ = true;
+        finished = true;
+    }
+};
+
 bool ScreencapMgr::connect() {
+    if (cleanup_failed_) return fail(capture_error(MAA_WS_INVALID_STATE, MAA_WS_STAGE_CONNECT, "Provider cleanup failed; destroy and recreate the Manager"));
     auto operation = begin_operation(MAA_WS_STAGE_CONNECT); OperationGuard operation_guard {*this};
-    inactive();
-    if (!operation->check(error_)) return false;
+    const bool interrupted = !operation->check(error_);
+    if (!stop_selected(MAA_WS_STAGE_CONNECT, interrupted) || interrupted || !operation->check(error_)) return false;
     build_builtin_units();
     if (units_.empty()) return fail(capture_error(MAA_WS_METHOD_UNAVAILABLE, MAA_WS_STAGE_CONNECT, "No matching capture provider"));
-    active_ = true;
-    for (auto& [name,unit] : units_) unit->enable_diagnostics(bool(options_.policy_flags & MAA_WS_POLICY_DIAGNOSTICS));
     struct Candidate { std::string name; std::shared_ptr<ScreencapBase> unit; std::chrono::steady_clock::duration duration; };
     std::vector<Candidate> candidates;
-    const auto take = [&](const std::shared_ptr<ScreencapBase>& unit) -> std::optional<CaptureFrame> {
-        if (!operation->check(error_)) return {};
-        unit->set_operation(operation);
-        auto frame = unit->screencap();
-        if (!operation->check(error_,frame ? frame->source.method : unit->last_error().method)) return {};
-        if (!frame) { error_ = unit->last_error(); return {}; }
-        if (!validate_custom_frame(*frame, MAA_WS_STAGE_CONNECT)) return {};
-        // Every retained first frame owns pixels even for a C++ provider view.
-        frame->image = frame->image.clone();
-        if (!operation->accepts(*frame,error_)) return {};
-        return frame;
-    };
-    const auto cleanup = [&](const std::shared_ptr<ScreencapBase>& unit) {
-        try { if (!unit->release_resources()) { error_ = unit->last_error(); return false; } }
-        catch (...) { error_ = capture_error(MAA_WS_INTERNAL_ERROR, MAA_WS_STAGE_CONNECT, "Candidate cleanup threw an exception"); return false; }
-        return true;
-    };
-    try {
-        // Fixed methods and a single custom provider do not need benchmarking
-        // or an extra activation that could lose their only valid first frame.
-        if (units_.size() == 1) {
-            auto& [name, unit] = *units_.begin();
-            auto frame = take(unit);
-            if (!frame) { inactive(); return false; }
-            selected_ = unit; selected_unit_name_ = name; pending_frame_ = std::move(frame);
-            connected_ = true; return true;
-        }
-        for (auto& [name, unit] : units_) {
-            const auto start = std::chrono::steady_clock::now();
-            std::optional<CaptureFrame> frame;
-            try { frame = take(unit); }
-            catch (...) { error_ = capture_error(MAA_WS_INTERNAL_ERROR, MAA_WS_STAGE_CONNECT, "Candidate capture threw an exception"); }
-            const auto duration = std::chrono::steady_clock::now() - start;
-            LogDebug << "candidate=" << name << " sample_ns=" << std::chrono::duration_cast<std::chrono::nanoseconds>(duration).count()
-                << " samples=1 phase=cold valid=" << bool(frame) << " error=" << (frame ? 0 : error_.code)
-                << " stage=" << (frame ? 0 : error_.stage) << " native=" << (frame ? 0 : error_.native_code);
-            if (!cleanup(unit)) { inactive(); return false; }
-            if (!operation->check(error_)) { inactive(); return false; }
-            if (frame) candidates.push_back({name, unit, duration});
-        }
-        std::stable_sort(candidates.begin(), candidates.end(), [](const auto& a, const auto& b) { return a.duration < b.duration; });
-        for (const auto& candidate : candidates) {
-            std::optional<CaptureFrame> frame;
-            try { frame = take(candidate.unit); }
-            catch (...) { error_ = capture_error(MAA_WS_INTERNAL_ERROR, MAA_WS_STAGE_CONNECT, "Candidate activation threw an exception"); }
-            if (frame) {
-                selected_ = candidate.unit; selected_unit_name_ = candidate.name;
-                pending_frame_ = std::move(frame); connected_ = true; return true;
+    const auto take = [&](const std::string& name, const std::shared_ptr<ScreencapBase>& unit,
+                          std::chrono::steady_clock::duration* trial_duration = nullptr) {
+        if (!operation->check(error_)) return false;
+        CandidateAttempt attempt {*this, unit, *operation};
+        auto start = std::chrono::steady_clock::now();
+        const auto sample = [&]() -> std::optional<CaptureFrame> {
+            unit->enable_diagnostics(bool(options_.policy_flags & MAA_WS_POLICY_DIAGNOSTICS));
+            start = std::chrono::steady_clock::now();
+            if (!operation->check(error_)) return {};
+            attempt.binding_attempted = true; // A throwing hook may have partially bound the operation.
+            unit->set_operation(operation);
+            if (!operation->check(error_)) return {};
+            auto frame = unit->screencap();
+            if (!operation->check(error_, frame ? frame->source.method : unit->last_error().method)) return {};
+            if (!frame) {
+                error_ = unit->last_error();
+                if (!error_.code) fail(capture_error(MAA_WS_CAPTURE_FAILED, MAA_WS_STAGE_CONNECT, "Candidate did not return a frame"));
+                return {};
             }
-            if (!cleanup(candidate.unit)) { inactive(); return false; }
-            if (!operation->check(error_)) { inactive(); return false; }
+            if (!validate_custom_frame(*frame, MAA_WS_STAGE_CONNECT)) return {};
+            // A retained first frame must own its pixels even for a C++ provider view.
+            frame->image = frame->image.clone();
+            if (!operation->accepts(*frame, error_)) return {};
+            return frame;
+        };
+        std::optional<CaptureFrame> frame;
+        std::string selected_name;
+        try {
+            frame = sample();
+            if (frame && !trial_duration) selected_name = name;
+        } catch (...) {
+            frame.reset();
+            if (operation->check(error_))
+                fail(capture_error(MAA_WS_INTERNAL_ERROR, MAA_WS_STAGE_CONNECT, "Candidate preparation or capture threw an exception"));
         }
-        inactive();
-        if (!error_.code) fail(capture_error(MAA_WS_CAPTURE_FAILED, MAA_WS_STAGE_CONNECT, "All capture methods failed"));
-        return false;
-    } catch (...) { inactive(); if (!operation->check(error_)) return false; throw; }
+        if (trial_duration) *trial_duration = std::chrono::steady_clock::now() - start;
+        if (!attempt.unbind(!frame)) frame.reset();
+        if (frame && !operation->check(error_, frame->source.method)) frame.reset();
+        if (frame && !trial_duration) {
+            attempt.commit(std::move(selected_name), std::move(*frame));
+            return true;
+        }
+        return attempt.rollback(!frame) && frame.has_value();
+    };
+    // A single provider keeps its first frame without a trial release and reopen.
+    if (units_.size() == 1) {
+        auto& [name, unit] = *units_.begin();
+        return take(name, unit);
+    }
+    for (auto& [name, unit] : units_) {
+        std::chrono::steady_clock::duration duration {};
+        const bool valid = take(name, unit, &duration);
+        if (cleanup_failed_ || !operation->check(error_)) return false;
+        LogDebug << "candidate=" << name << " sample_ns=" << std::chrono::duration_cast<std::chrono::nanoseconds>(duration).count()
+            << " samples=1 phase=cold valid=" << valid << " error=" << (valid ? 0 : error_.code)
+            << " stage=" << (valid ? 0 : error_.stage) << " native=" << (valid ? 0 : error_.native_code);
+        if (valid) candidates.push_back({name, unit, duration});
+    }
+    std::stable_sort(candidates.begin(), candidates.end(), [](const auto& a, const auto& b) { return a.duration < b.duration; });
+    for (const auto& candidate : candidates) {
+        if (take(candidate.name, candidate.unit)) return true;
+        if (cleanup_failed_ || !operation->check(error_)) return false;
+    }
+    return false;
 }
 std::optional<CaptureFrame> ScreencapMgr::screencap() {
     if (!connected_ || !selected_) { fail(capture_error(MAA_WS_INVALID_STATE, MAA_WS_STAGE_CAPTURE, "Manager is not connected")); return {}; }
     auto operation = begin_operation(MAA_WS_STAGE_CAPTURE); OperationGuard operation_guard {*this};
-    selected_->set_operation(operation);
-    try {
-    std::optional<CaptureFrame> frame;
-    bool connection_frame = false;
-    if (pending_frame_) {
-        auto pending = std::move(*pending_frame_); pending_frame_.reset();
-        MaaWSError freshness {};
-        if (selected_->validate_pending_frame(pending) && operation->accepts(pending,freshness)) {
-            connection_frame = true;
-            frame = std::move(pending);
+    bool operation_interrupted = false;
+    const auto check_operation = [&](uint64_t method = 0) {
+        operation_interrupted = !operation->check(error_, method);
+        return !operation_interrupted;
+    };
+    const auto take = [&]() -> std::optional<CaptureFrame> {
+        selected_->set_operation(operation);
+        std::optional<CaptureFrame> frame;
+        bool connection_frame = false;
+        if (pending_frame_) {
+            auto pending = std::move(*pending_frame_); pending_frame_.reset();
+            MaaWSError freshness {};
+            if (selected_->validate_pending_frame(pending) && operation->accepts(pending, freshness)) {
+                connection_frame = true;
+                frame = std::move(pending);
+            }
         }
-    }
-    if (!frame) {
-        if (!operation->check(error_)) { inactive(); return {}; }
-        frame = selected_->screencap();
-    }
-    if (!operation->check(error_,frame ? frame->source.method : selected_->last_error().method)) { inactive(); return {}; }
-    if (!frame) { error_ = selected_->last_error(); if (error_.code == MAA_WS_CANCELLED || error_.code == MAA_WS_DEADLINE_EXCEEDED) inactive(); return {}; }
-    if (!validate_custom_frame(*frame,MAA_WS_STAGE_CAPTURE)) return {};
-    if (connection_frame) frame->sample.flags |= MAA_WS_SAMPLE_CONNECT_PENDING;
-    if (options_.target.type == MAA_WS_TARGET_CUSTOM) frame->image = frame->image.clone();
-    if (!operation->accepts(*frame,error_)) {
-        if (error_.code == MAA_WS_CANCELLED || error_.code == MAA_WS_DEADLINE_EXCEEDED) inactive();
+        if (!frame) {
+            if (!check_operation()) return {};
+            frame = selected_->screencap();
+        }
+        if (!check_operation(frame ? frame->source.method : selected_->last_error().method)) return {};
+        if (!frame) {
+            error_ = selected_->last_error();
+            if (!error_.code) fail(capture_error(MAA_WS_CAPTURE_FAILED, MAA_WS_STAGE_CAPTURE, "Provider did not return a frame"));
+            return {};
+        }
+        if (!validate_custom_frame(*frame, MAA_WS_STAGE_CAPTURE)) return {};
+        if (connection_frame) frame->sample.flags |= MAA_WS_SAMPLE_CONNECT_PENDING;
+        if (options_.target.type == MAA_WS_TARGET_CUSTOM) frame->image = frame->image.clone();
+        if (!operation->accepts(*frame, error_)) {
+            // This error came from the operation, not from the provider.
+            operation_interrupted = error_.code == MAA_WS_CANCELLED || error_.code == MAA_WS_DEADLINE_EXCEEDED;
+            return {};
+        }
+        return frame;
+    };
+    std::optional<CaptureFrame> frame;
+    try { frame = take(); }
+    catch (...) {
+        if (operation->check(error_)) fail(capture_error(MAA_WS_INTERNAL_ERROR, MAA_WS_STAGE_CAPTURE, "Provider capture threw an exception"));
+        unbind_operation(*selected_, *operation, true);
+        stop_selected(MAA_WS_STAGE_CAPTURE, true);
         return {};
     }
+    // Provider errors describe this frame, not the Manager's cancellation state.
+    if (!unbind_operation(*selected_, *operation, !frame) || operation_interrupted
+        || !operation->check(error_, frame ? frame->source.method : error_.method)) {
+        stop_selected(MAA_WS_STAGE_CAPTURE, true);
+        return {};
+    }
+    if (!frame) return {};
     frame->source.frame_id = ++next_frame_;
-    frame->sample.delivered_at_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    frame->sample.delivered_at_ns = capture_clock_ns();
     if ((options_.policy_flags & MAA_WS_POLICY_DIAGNOSTICS) && (next_frame_ <= 4 || !(next_frame_ & (next_frame_ - 1))))
         LogDebug << "event=frame_delivered method=" << frame->source.method << " elapsed_ns=" << capture_clock_ns()-operation->started_ns
             << " sample=" << frame->sample.sample_id << " flags=" << frame->sample.flags << " delivery=" << next_frame_;
     return frame;
-    } catch (...) { inactive(); if (!operation->check(error_)) return {}; throw; }
 }
 void ScreencapMgr::inactive() {
-    pending_frame_.reset();
-    if (active_) for (auto& [name, unit] : units_) {
-        try { if (!unit->release_resources()) error_ = unit->last_error(); }
-        catch (...) { error_ = capture_error(MAA_WS_INTERNAL_ERROR, MAA_WS_STAGE_CAPTURE, "Capture cleanup threw an exception"); }
-    }
-    active_ = false; connected_ = false; selected_.reset(); selected_unit_name_.clear();
+    stop_selected(MAA_WS_STAGE_CAPTURE, false);
 }
 }

@@ -20,7 +20,11 @@ typedef void* MaaWSMonitorSnapshotHandle;
 typedef void* MaaWSCancelHandle;
 /* Table is copied. Pixel memory remains readable until release_frame returns.
  * release_frame runs after every screencap invocation, including failure.
- * It is optional for persistent provider memory. No C++ exceptions across FFI. */
+ * It is optional for persistent provider memory. No C++ exceptions across FFI.
+ * On screencap failure, an optional MaaWSError may use a defined nonzero code,
+ * with reserved and method zero and stage 0, CALLBACK or CAPTURE. The library
+ * reports valid errors at stage CALLBACK; absent or invalid errors become
+ * CAPTURE_FAILED. Error output is ignored on success. */
 typedef struct MaaWSCustomScreencapCallbacks_ {
     uint32_t struct_size, reserved;
     MaaWSBool (*connect)(void*);
@@ -42,7 +46,9 @@ MAA_WS_EXPORT MaaWSManagerHandle MaaWSManagerCreate(const MaaWSCaptureOptions* o
 MAA_WS_EXPORT MaaWSManagerHandle MaaWSManagerCreateWithPolicy(const MaaWSCaptureOptions* options, const MaaWSCapturePolicy* policy, MaaWSError* error);
 MAA_WS_EXPORT MaaWSManagerHandle MaaWSManagerCreateAdvanced(const MaaWSCaptureOptions* options, const MaaWSAdvancedCapturePolicy* policy, MaaWSError* error);
 /* Handle survives Manager destruction. Request is concurrent-safe; destruction
- * of the same handle must not race a request. It cancels only an active call. */
+ * of the same handle must not race a request. A request can mark only the first
+ * active call it observes, never a later call. Returns false if that call ends
+ * before it can be marked, or if there is no active call when observed. */
 MAA_WS_EXPORT MaaWSCancelHandle MaaWSManagerGetCancellationHandle(MaaWSManagerHandle manager);
 MAA_WS_EXPORT MaaWSBool MaaWSCancelRequest(MaaWSCancelHandle cancellation);
 MAA_WS_EXPORT void MaaWSCancelHandleDestroy(MaaWSCancelHandle cancellation);

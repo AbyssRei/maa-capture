@@ -39,6 +39,11 @@ private:
     std::shared_ptr<CaptureOperation> begin_operation(uint32_t stage);
     void end_operation() noexcept;
     struct OperationGuard { ScreencapMgr& manager; ~OperationGuard() { manager.end_operation(); } };
+    struct CandidateAttempt;
+    bool record_cleanup_failure(const MaaWSError& error, bool has_primary, const char* action) noexcept;
+    bool unbind_operation(ScreencapBase& unit, const CaptureOperation& operation, bool has_primary) noexcept;
+    bool release_unit(ScreencapBase& unit, uint32_t stage, bool has_primary) noexcept;
+    bool stop_selected(uint32_t stage, bool has_primary) noexcept;
     const CaptureOptions options_;
     std::map<std::string, std::shared_ptr<ScreencapBase>> units_;
     std::shared_ptr<ScreencapBase> selected_;
@@ -47,7 +52,7 @@ private:
     MaaWSError error_ = capture_error(MAA_WS_OK, 0, "");
     uint64_t next_frame_ = 0;
     uint32_t custom_valid_fields_ = 0;
-    bool connected_ = false, active_ = false;
+    bool connected_ = false, cleanup_failed_ = false;
     std::shared_ptr<CaptureCancellation> cancellation_ = std::make_shared<CaptureCancellation>();
     uint64_t operation_epoch_ = 0;
 };
