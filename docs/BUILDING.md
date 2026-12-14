@@ -60,6 +60,7 @@ ctest --test-dir build-desktop -C Release --output-on-failure
 
 六语言运行门禁、最终 wheel 安装、源码包重建和 SDK 解压消费由 CI 执行。
 跨平台编译/桌面验收须查看各自结果，不能以 Windows 成功替代 macOS。
+下一轮桌面验证按[跨平台实机验收清单](NATIVE_ACCEPTANCE_CHECKLIST.md)执行和记录。
 
 焦点干扰补测可运行 `maa_capture_desktop --focus-cycles 60 --output <新目录>`。
 每屏覆盖无切换、原最小化时序、切其他自有窗口、程序恢复目标与独立宿主线程；

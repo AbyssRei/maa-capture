@@ -91,3 +91,25 @@ cmake --build build --config Release --parallel
 
 该轮验证沿用版本提升前的开发元数据，ABI 代际为 2；正式版本在其通过后独立提升至 2.0.0。
 本次没有使用 WSL 验证 Linux，Linux 结果来自 GitHub 托管 runner。
+
+## Windows 双屏实机复验（2026-12-14）
+
+本轮执行的用例全部通过，无 CTest 跳过。基线为 `a842ccd476f69c68bb71f4ae22ae1e88b45e7702`；构建时只有验收清单文档改动，清单中的提交标记带 `-dirty`，不作为正式发布资产。使用 Windows 11 x64（10.0.26300）本地交互桌面、CMake 4.4.3、MSVC 19.52.37029.0、SDK 10.0.28000.0、Release。主屏 1920×1080、100%、原点 `(0,0)`；左侧副屏 2560×1440、150%、原点 `(-2560,0)`。未将两个输出与适配器 LUID 对照，**不算跨 GPU 验收**。
+
+| 项目 | FramePool 开 | FramePool 关 |
+| --- | --- | --- |
+| 非桌面 CTest，各 1 轮 | 8/8 通过 | 7/7 通过 |
+| 桌面 CTest，各 3 轮 | 3 项 × 3 轮，9/9 通过 | 2 项 × 3 轮，6/6 通过 |
+| DXGI 自有窗口跨输出补测 | 3/3 通过 | 3/3 通过 |
+| 主屏 120 秒长跑，各 1 轮 | FramePool 缓存路径：702 帧，句柄 435→422，GDI 9→9 | PrintWindow：738 帧，句柄 255→253，GDI 9→9 |
+| C ABI 2：`MaaWS` 导出名称 | 与基线一致，27/27 | 与基线一致，27/27 |
+
+- [桌面套件](../tests/windows_desktop.cpp)在双屏验证了 320×240 BGR 色块、整屏来源与 DXGI 窗口裁剪、严格后台及每屏每轮 20 次最小化/停用状态恢复。套件含受控故障注入（如强制 DXGI 无更新），不能把这些结果记成系统自然失效。[独立 DXGI ROI 回归](../tests/windows_dxgi_window_roi.cpp#L106)另验证更新后的像素、采样标记及帧在 Manager 销毁后仍可读。
+- 跨输出补测先用固定 DXGI 窗口方法捕获自有测试窗，再重连以暂存首帧并把窗口移过两屏分界。首次取图没有交付旧暂存帧，新建 Manager 也拒绝连接；两条路径均报 `UNSUPPORTED_GEOMETRY`（12），库未移动或缩放窗口。移回单屏后恢复捕获，先前已交付的测试像素仍可读。此项使用临时探针，不是现有 CTest 的一部分。
+- 自然 DXGI 无更新超时和缓存回放各自在**副屏 6/6 次触发，主屏 0/6 次触发**（两配置各 3 轮）。主屏记为「未触发」，不是失败，也不算覆盖。启用 FramePool 的[关闭用例](../tests/windows_framepool_close.cpp#L119) CTest 3/3 通过；第 1、3 轮日志分别记录了两种缓存设置的 WinRT `Closed`、拒绝失效帧和旧像素保留，第 2 轮没有保存对应的详细输出行。
+- 长跑的资源数字是进入运行约 3 秒后的暖机采样到最后一帧的变化，**不是**停用后计数，不证明无泄漏；本轮不作吞吐比较。停用后资源回稳、真实硬件移除或非注入 `ACCESS_LOST`、热插拔、镜像/旋转、更多系统／WinRT／驱动版本仍待验证。未运行 Linux 或 macOS 实机用例，未保存屏幕图像。
+
+复跑方法见[跨平台实机验收清单](NATIVE_ACCEPTANCE_CHECKLIST.md)。本轮在独立临时目录分别配置 FramePool 开/关，在每个构建目录执行 `ctest --test-dir <构建目录> -C Release -L '^desktop$' -j 1 -V`，桌面用例串行运行。证据在验收主机本地，不随仓库分发：`controls-{on,off}.log`、`desktop-{on,off}-{1,2,3}.log`、`cross-output-{on,off}-{1,2,3}.log`、`soak-{on,off}.log`，以及临时 `dxgi_cross_output.py`、两套 `maa-capture-build-Release.json`。
+
+- FramePool 开 DLL SHA-256：`6bddbe9a6ffe9203008843557b535cebba1b32ba9b292a4f1b89c4fb1cab2bb8`
+- FramePool 关 DLL SHA-256：`3fe8df5c71b2a156232f91e3b9b201d071c7f39fa9787417bbdd3b82d9c982cc`
