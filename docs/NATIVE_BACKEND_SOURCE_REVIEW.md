@@ -59,4 +59,5 @@
 
 - 已完成源码核对及修复方案；未实施后端修复，暂无本轮新增原生实测或可宣称修复后的通过次数。
 - 优先补齐 Linux 受控 producer/协议 harness 和 macOS 交互式环境，先复现再修。后续不要改写旧探针断言来冒充回归通过。
-- Windows FramePool/DXGI 的采样时间表达、DXGI 受保护内容三态和旧取消探针是否退役仍为独立产品决策。
+- Windows FramePool/DXGI 的采样时间表达和 DXGI 受保护内容三态仍为独立产品决策。
+- 依赖 CDB 的旧取消探针及其启动脚本已移除；跨操作取消继续由[不依赖调试器的 CTest 回归](../tests/cancel_epoch.cpp)覆盖。
