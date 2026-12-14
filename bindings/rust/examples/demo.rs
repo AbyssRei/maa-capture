@@ -5,7 +5,7 @@ fn main(){
     assert!(m.register_custom("test",||Some(CaptureFrame::provider("test",vec![10,20,30,255],1,1,4,4,8).unwrap()),||{}).unwrap());
     assert!(m.connect());
     let f=m.screencap().unwrap();assert_eq!(f.data,vec![10,20,30]);assert_eq!(f.source.source_key[0],b't');
-    assert_eq!(f.sample.sample_id,0);assert_eq!(f.sample.sampled_at_ns,0);
+    assert_eq!(f.sample.sample_id,0);assert_eq!(f.sample.sampled_at_ns,0);assert_eq!(f.sample.native_sampled_at_ns,0);assert_eq!(f.sample.native_clock,0);assert_eq!(f.sample.reserved,0);
     m.inactive();m.close();m.close();
     match Manager::new_advanced(Target::custom("test",8).unwrap(),0,CapturePolicy{connect_timeout_ns:1_000_000_000,..Default::default()}) {
         Ok(mut manager)=>{
@@ -16,5 +16,5 @@ fn main(){
         },
         Err(e)=>assert!(e.contains("does not support advanced"),"{}",e),
     }
-    println!("Rust ABI 2 OK");
+    println!("Rust ABI 3 OK");
 }

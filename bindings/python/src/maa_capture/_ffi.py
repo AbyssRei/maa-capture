@@ -71,6 +71,9 @@ class MaaWSFrameSampleInfo(C.Structure):
         ('sampled_at_ns', C.c_uint64),
         ('delivered_at_ns', C.c_uint64),
         ('session_id', C.c_uint64),
+        ('native_sampled_at_ns', C.c_uint64),
+        ('native_clock', C.c_uint32),
+        ('reserved', C.c_uint32),
     ]
 class MaaWSMonitorInfo(C.Structure):
     _fields_ = [

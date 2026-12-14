@@ -1,4 +1,6 @@
-# ABI 2 集成契约
+# ABI 3 集成契约（R06，未发布）
+
+R06 将 C ABI 和 SOVERSION 升至 3，函数名不变。绑定须先通过 `MaaWSGetAbiVersion` 检查代际并拒绝不匹配的库；ABI 2 绑定不能安全使用 ABI 3 的采样结构。软件版本暂保持 3.0.0，另按发布策略提升。
 
 管理器创建时必须提交一个带标签的 CaptureTarget。monitor 使用设备 key，window 使用
 平台和 HWND/CGWindowID，可附进程 ID；PipeWire 和 Wlr 使用外部授权/会话配置，
@@ -54,7 +56,7 @@ connect 成功后保留正式会话的独立首帧，首次 screencap 前复验�
 候选冷启动只有一个有效样本时按该次真实取样耗时排序；诊断记录样本数，不伪造稳定采样耗时。
 固定方式不测速、不换方式。默认 auto 及前台候选仍可能激活目标。
 
-### 显式 FramePool 缓存扩展（未发布）
+### 显式 FramePool 缓存扩展
 
 旧 MaaWSCaptureOptions、MaaWSFrameInfo 的布局与精确 struct_size 检查不变，reserved 仍须为零。
 先查询 MaaWSGetApiFeatures：MAA_WS_FEATURE_SAMPLE_INFO 表示有帧取样信息查询；
@@ -63,7 +65,7 @@ MAA_WS_FEATURE_FRAMEPOOL_CACHE 表示本构建支持显式 FramePool 缓存策�
 
 ```c
 MaaWSCapturePolicy policy = {sizeof(MaaWSCapturePolicy), 0, MAA_WS_POLICY_FRAMEPOOL_CACHE};
-/* Only after checking MAA_WS_FEATURE_FRAMEPOOL_CACHE. options remains ABI 2. */
+/* Only after checking ABI 3 and MAA_WS_FEATURE_FRAMEPOOL_CACHE. */
 MaaWSManagerHandle manager = MaaWSManagerCreateWithPolicy(&options, &policy, &error);
 MaaWSFrameSampleInfo sample = {0}; sample.struct_size = sizeof(sample);
 /* frame has independent ownership, including after manager destruction. */
@@ -82,13 +84,15 @@ frame_id 是 Manager 的成功交付序号。sample_id 是后端成功取样序�
 MAA_WS_SAMPLE_NEW/REUSED 标记当前交付路径，CONNECT_PENDING 可与其组合；
 后台已取得的新样本随后通过无更新回退交付时标记 REUSED，其 sample_id 可以高于上次交付。
 session_id 是后端内部的会话代次，不用于跨 Manager 比较。
-自定义 provider 及尚未实现原生取样信息的后端返回 UNKNOWN（取样序号/时间为零）；
+自定义 provider 及尚未实现库侧取样信息的后端返回 UNKNOWN（取样序号/时间为零）；
 CONNECT_PENDING 与交付时间仍可记录。元数据随独立帧保存。
 
+ABI 3 的 `MaaWSFrameSampleInfo` 尾部追加 `native_sampled_at_ns`（u64）、`native_clock`（u32，0 为未知、1 为 Windows QPC）和 `reserved`（u32，必须为零）。Windows FramePool 的 `SystemRelativeTime` 和 DXGI 的 `LastPresentTime` 归一化为单调 QPC 纳秒；零值、无效时间或仅指针更新时原生时间未知。其他后端及自定义来源的原生时间未知；PipeWire 未做时间戳变更。缓存复用保留原样本的原生元数据。这不是应用渲染时间，也不证明内容发生变化；不能将它与库侧时间混为一谈。
+
 Python 使用 Manager(..., framepool_cache=True)，返回 frame.sample；Node.js/C#/Java 使用 framepoolCache；
-Go 使用 NewManagerWithPolicy，Rust 使用 Manager::new_with_policy。新绑定会先探测功能位，
-旧 ABI 2 库继续走旧入口并返回未知采样信息，请求缓存则明确失败。
-C++ CaptureFrame、基类及 Manager 布局已改变，必须和当前 SDK 成套重新编译；C ABI 仍为 2。
+Go 使用 NewManagerWithPolicy，Rust 使用 Manager::new_with_policy。绑定必须先检查 ABI，再探测功能位；
+ABI 不匹配时拒绝加载，不得回退到旧入口。
+C++ CaptureFrame、基类及 Manager 布局已改变，必须和当前 SDK 成套重新编译。
 Rust 的完整结构字面量须提供新增的 sample（或使用 CaptureFrame::provider），
 Go 应更新无键结构字面量或改用带字段名构造；这些公开 SDK/绑定变化按软件 MAJOR 发布。
 
@@ -106,7 +110,7 @@ Go 应更新无键结构字面量或改用带字段名构造；这些公开 SDK/
 - DXGI 缓存仅在 `DXGI_ERROR_WAIT_TIMEOUT` 的无更新路径复用；access lost、权限、设备、输出/布局/窗口裁剪变化均不能回退。全输出或窗口裁剪都保留原采样元数据及本会话来源。默认 DXGI 仍在无更新时超时。
 - 严格后台在构造/试用之前过滤可能激活的 ScreenDC 与 DXGI 窗口方式，不通过“抢焦点再切回”实现。固定不合规方式明确失败；组合只在原授权集合中筛选。FramePool/PrintWindow 的最终最小化恢复使用不激活方式。同一输出的 DXGI 实例仍受系统 duplication 限制，不共享其他 Manager 的像素缓存。
 - `MaaWSGetMethodBehavior` 独立报告 `NO_ACTIVATE`、`MAY_ACTIVATE`、`PSEUDO_MINIMIZE`、`COOPERATIVE_WAIT`、`UNCANCELLABLE_CALLS`。行为声明不代替编译可用性、来源范围或运行时连接验证；未知行为不是“不激活”承诺。当前严格后台只承诺本库不主动激活 Windows 目标，用户/目标自身的激活不在保证内。
-- `fresh_only` 要求在当前调用开始后从后端重新取样，拒绝缓存重放及调用开始前的连接首帧。`max_sample_age_ns` 按原始 `sampled_at_ns` 计算，过龄返回 `MAA_WS_STALE_FRAME`。自定义来源没有可认证的原生采样时间，创建时明确拒绝这些策略。新取样仍不证明像素变化；内容变化信息保持未知。
+- `fresh_only` 要求在当前调用开始后从后端重新取样，拒绝缓存重放及调用开始前的连接首帧。`max_sample_age_ns` 按原始库侧 `sampled_at_ns` 而非原生时间计算，过龄返回 `MAA_WS_STALE_FRAME`。自定义来源没有可认证的原生采样时间，创建时明确拒绝这些策略。新取样仍不证明像素变化；内容变化信息保持未知。
 - `connect_timeout_ns`、`capture_timeout_ns` 及 `first_frame_timeout_ns` 从一次调用开始形成绝对截止时间。连接首帧期限覆盖全部试用与正式首帧验证，和总连接期限取更早者，不能每个候选重置。超过期限返回 `MAA_WS_DEADLINE_EXCEEDED`。
 
 `MaaWSManagerGetCancellationHandle` 返回单独拥有的取消句柄。`MaaWSCancelRequest` 可在其他线程请求取消当前调用。

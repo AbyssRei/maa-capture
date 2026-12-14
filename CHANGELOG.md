@@ -4,6 +4,12 @@
 提交遵循 [Conventional Commits 1.0.0](https://www.conventionalcommits.org/zh-hans/v1.0.0/)。
 以下版本属于 maa-capture 的重新编号，旧项目已发布的发行版不覆盖、不重新发布。
 
+## Unreleased
+
+- BREAKING CHANGE（R06）：C ABI 升至 3，SOVERSION 升至 3。`MaaWSFrameSampleInfo` 尾部追加 `native_sampled_at_ns`（u64）、`native_clock`（u32，0 未知、1 Windows QPC）及必须为零的 `reserved`（u32）；函数名不变，旧绑定必须通过 ABI 查询拒绝不匹配的库并升级。软件版本暂保持 3.0.0，按发布策略另行提升；本变更尚未发布。
+- Windows FramePool 的 `SystemRelativeTime` 和 DXGI 的 `LastPresentTime` 归一化为单调 QPC 纳秒；零、无效或仅指针更新时原生时间未知。其他后端和自定义来源的原生时间未知，缓存保留原始元数据；没有 PipeWire 时间戳变更。原生时间不是应用渲染时间或内容变化证明。
+- `sampled_at_ns` / `timestamp_ns` 仍为库侧读取前时间，`delivered_at_ns` 独立记录交付；`fresh_only` 和 `max_sample_age_ns` 继续使用既有库侧时间语义。
+
 ## 3.0.0（2026-10-26）
 
 - BREAKING CHANGE：Rust/Go 公开 CaptureFrame 新增 sample 字段，需更新完整结构字面量；C++ 基类与管理器布局、可复制性改变，所有 SDK 消费方须成套重编译。软件按 MAJOR 发布，原 C ABI 2 的结构及入口仍兼容。

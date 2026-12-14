@@ -76,7 +76,7 @@ bool ScreencapMgr::record_cleanup_failure(const MaaWSError& error, bool has_prim
     // or enter another session with this Manager (even with a different unit).
     cleanup_failed_ = true;
     if (!has_primary) error_ = error;
-    // ABI 2 has one structured error slot. A diagnostic sink must not mask either error.
+    // The C interface has one structured error slot. A diagnostic sink must not mask either error.
     try {
         if (g_log_sink) {
             std::ostringstream log;

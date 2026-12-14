@@ -14,7 +14,7 @@ function load() {
     const lib = koffi.load(requested);
     try {
         const abi = lib.func('uint32 MaaWSGetAbiVersion(void)')();
-        if (abi !== 2) throw new Error('Expected ABI 2, got '+abi);
+        if (abi !== 3) throw new Error('Expected ABI 3, got '+abi);
         api = {
             features:lib.func('uint64 MaaWSGetApiFeatures(void)')(),
             create:lib.func('void *MaaWSManagerCreate(MaaWSCaptureOptions *, _Inout_ MaaWSError *)'),

@@ -110,6 +110,10 @@ int trial(HINSTANCE instance, bool cache, bool require_closed) {
         std::fprintf(stderr, "cache=%d: pre-close pixels do not match the owned fixture\n", cache);
         return 3;
     }
+    const auto& sample = first->sample;
+    std::printf("FramePool cache=%d native_ns=%llu clock=%u\n", cache,
+        static_cast<unsigned long long>(sample.native_sampled_at_ns), sample.native_clock);
+    if (!sample.native_sampled_at_ns || sample.native_clock != MAA_WS_NATIVE_CLOCK_WINDOWS_QPC || sample.reserved) return 3;
     const auto closed = capture.*member(ClosedFlag{});
     const auto item = capture.*member(CaptureItem{});
     if (!item || !closed || closed->load()) {

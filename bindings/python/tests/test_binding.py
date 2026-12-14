@@ -1,4 +1,4 @@
-"""Deterministic ABI 2 binding regression entry; desktop checks are explicit."""
+"""Deterministic ABI 3 binding regression entry; desktop checks are explicit."""
 from __future__ import annotations
 import ctypes as C
 from dataclasses import FrozenInstanceError, replace
@@ -36,6 +36,8 @@ class BindingTests(unittest.TestCase):
                 self.assertEqual(first.sample.flags,4)
                 self.assertEqual(first.sample.sample_id,0)
                 self.assertEqual(first.sample.sampled_at_ns,0)
+                self.assertEqual(first.sample.native_sampled_at_ns,0)
+                self.assertEqual(first.sample.native_clock,0)
                 self.assertGreater(first.sample.delivered_at_ns,0)
             self.assertGreater(second.source.frame_id,first.source.frame_id)
             with self.assertRaises(FrozenInstanceError):
@@ -264,13 +266,17 @@ class BindingTests(unittest.TestCase):
         self.assertEqual(method_capabilities(32).scopes,2)
     def test_runtime_and_abi(self):
         info = runtime_info()
-        self.assertEqual(info.abi_version,2)
+        self.assertEqual(info.abi_version,3)
         self.assertEqual(info.version,__version__)
         self.assertEqual(info.platform,{"win32":"windows","darwin":"macos","linux":"linux"}[sys.platform])
         self.assertEqual(C.sizeof(F.MaaWSCaptureTarget),816)
         self.assertEqual(C.sizeof(F.MaaWSImageView),40)
         self.assertEqual(C.sizeof(F.MaaWSFrameInfo),1584)
         self.assertEqual(C.sizeof(F.MaaWSCaptureOptions),832)
+        self.assertEqual(C.sizeof(F.MaaWSFrameSampleInfo),56)
+        self.assertEqual(F.MaaWSFrameSampleInfo.native_sampled_at_ns.offset,40)
+        self.assertEqual(F.MaaWSFrameSampleInfo.native_clock.offset,48)
+        self.assertEqual(F.MaaWSFrameSampleInfo.reserved.offset,52)
         with self.assertRaises((CaptureException,RuntimeError)):
             Manager(target=CustomTarget("test"),framepool_cache=True)
         with self.assertRaises(TypeError):
@@ -279,12 +285,13 @@ class BindingTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError,rf"package={__version__}.*native=unknown.*unknown"):
             _loader._validate(missing,None)
         wrong = Mock()
-        wrong.MaaWSGetAbiVersion.return_value = 1
-        with self.assertRaisesRegex(RuntimeError,"expected ABI 2, got 1"):
+        wrong.MaaWSGetAbiVersion.return_value = 2
+        with self.assertRaisesRegex(RuntimeError,"expected ABI 3, got 2"):
             _loader._validate(wrong,"test.dll")
+        wrong.MaaWSGetRuntimeInfo.assert_not_called()
         wrong.MaaWSManagerCreate.assert_not_called()
         partial = Mock(spec=["MaaWSGetAbiVersion"])
-        partial.MaaWSGetAbiVersion.return_value = 2
+        partial.MaaWSGetAbiVersion.return_value = 3
         with self.assertRaisesRegex(RuntimeError,"MaaWSGetRuntimeInfo"):
             _loader._validate(partial,"test.dll")
     def test_snapshots(self):

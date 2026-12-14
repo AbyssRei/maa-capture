@@ -1,4 +1,5 @@
 #include "maa-capture/Windows/FramePoolScreencap.h"
+#include "NativeSampleClock.hpp"
 
 #if MWS_FRAMEPOOL_AVAILABLE
 
@@ -430,6 +431,8 @@ std::optional<Image> FramePoolScreencap::read_frame_on_worker()
     Image result = bgra_to_bgr(image);
     captured_bounds_ = frame_rect;
     native_sample_time_ = native_time;
+    // WinRT TimeSpan uses 100 ns units in the QPC clock domain.
+    native_sampled_at_ns_ = mws::detail::native_counter_to_ns(native_time, 10'000'000);
     return result;
 }
 

@@ -1,8 +1,7 @@
 # maa-capture
 
-跨平台原生截图 SDK，提供 C/C++ 和六语言绑定。当前源码版本为 **3.0.0，ABI 2**；
-2.x 的 C++ SDK 消费者和使用旧 C# 构造器的预编译消费者须重编译；Rust/Go 完整帧结构字面量需迁移。
-原 C ABI 2 结构与入口保持兼容；ABI 1 消费者仍须升级绑定。
+跨平台原生截图 SDK，提供 C/C++ 和六语言绑定。软件版本暂为 **3.0.0**；未发布的 R06 契约升级到 **C ABI 3 / SOVERSION 3**，版本号将在发布流程中另行提升。
+帧采样结构追加原生时间字段，ABI 2 绑定必须通过 ABI 查询拒绝 ABI 3 库，并与 SDK 成套升级；详见[迁移指南](docs/API_MIGRATION.md)。
 
 - Windows：严格按显示器设备 key 捕获；支持窗口 GDI、FramePool、DXGI 裁剪、PrintWindow、ScreenDC。
 - macOS 14+：ScreenCaptureKit 显示器/窗口捕获，按过滤器的 point/pixel 比例请求原生网格。

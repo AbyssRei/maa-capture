@@ -1,6 +1,6 @@
 # 跨平台实机验收清单
 
-本清单用于执行和跟踪；通过范围以验证记录为准。基线 `a842ccd4` 的[三平台 CI](https://github.com/AbyssRei/maa-capture/actions/runs/49139132444)为 13 个任务通过、0 失败、2 个发布任务跳过；macOS 的 `sample_clock` 是确定性夹具，不是 ScreenCaptureKit 桌面验收。Windows 首轮结果见[双屏实机复验](CAPTURE_SOURCE_VALIDATION.md#windows-双屏实机复验2026-12-14)，Linux/macOS 的失效路径见[源码核对报告](NATIVE_BACKEND_SOURCE_REVIEW.md)。
+本清单用于执行和跟踪；通过范围以验证记录为准。基线 `a842ccd4` 的[三平台 CI](https://github.com/AbyssRei/maa-capture/actions/runs/49139132444)为 13 个任务通过、0 失败、2 个发布任务跳过；macOS 的 `sample_clock` 是确定性夹具，不是 ScreenCaptureKit 桌面验收。Windows 首轮结果见[双屏实机复验](CAPTURE_SOURCE_VALIDATION.md#windows-双屏实机复验2026-12-14)，Linux/macOS 的失效路径见[源码核对报告](NATIVE_BACKEND_SOURCE_REVIEW.md)。R06 的 [Linux 交叉构建与 WSL2 验证](CAPTURE_SOURCE_VALIDATION.md#r06-linux-abi-3-交叉构建与-wsl2-验证2026-12-14)覆盖公共接口、加载名、安装消费者和本地 wheel；PipeWire/Wlr 未编入，不能据此勾选 Linux 实机或三平台候选包验收。
 
 ## 怎么执行和判定
 
@@ -40,11 +40,11 @@ Windows/macOS 的 monitor/window 和 Linux 的 Wlr 可用[子进程诊断脚本]
 
 ## P1：扩展矩阵与打包
 
-- [ ] **Windows 扩展。** 跨版本 WinRT/系统、不同驱动与真实跨 GPU 输出；125%+200%、旋转、镜像、虚拟/远程显示、热插拔。测试自然静态刷新与受控超时分开记录，复用只对明确允许且同会话的路径判定；原生采样时钟表达、DXGI 遮罩三态保持待产品决定。
+- [ ] **Windows 扩展。** 跨版本 WinRT/系统、不同驱动与真实跨 GPU 输出；125%+200%、旋转、镜像、虚拟/远程显示、热插拔。测试自然静态刷新与受控超时分开记录，复用只对明确允许且同会话的路径判定；检查 FramePool/DXGI 的 QPC 字段及回放时值是否保持不变。DXGI 遮罩三态仍待产品决定。
 - [ ] **PipeWire 故障/缓冲。** 每个支持版本隔离验证 FD 接管前/后失败、core listener、stream 创建、归还失败和数字复用。MemFd 和线性 DMA-BUF 分开测 mapoffset、chunk offset、padding、截断、负/短 stride、plane 数、modifier、同步错误及配平。畸形布局只用受控 producer/测试夹具，普通桌面测试不故意注入。持续高频供帧时验证等待、停用及归还有界。
 - [ ] **Wlr 协议异常。** 用隔离服务端覆盖 globals/版本协商、空 SHM、只声明 DMA-BUF、`buffer_done`、不返回终止事件、缓冲创建失败与对象释放顺序；换另一种支持的 compositor 或版本补对照。记录真实 compositor 没产生的事件为「未触发」，不能用协议注入结果替代实机。
 - [ ] **macOS 晚回调与布局。** 在原生桌面配合受控延迟夹具测等待超时、旧调用的晚到回调、随后停用/重连/销毁、像素锁配平；不能用外层 watchdog 证明系统请求已取消。补混合 DPI、镜像、旋转、Spaces 和跨系统版本；复用标识只在能受控时判定，不假设实机会复用。
-- [ ] **候选包干净安装。** 在三平台用候选 SDK 和最终 wheel 各自从干净环境安装，不加载源码构建树 DLL/so/dylib。比对 C ABI 2、资产/实际加载库的哈希、COMMIT、可用后端；C/C++ 普通和显式组件查找/编译/运行，Python 3.12 与当前支持版本分别对真实目标烟测。Node.js/C#/Java/Rust/Go 以仓库声明支持的平台为准。CI 产物验收与正式 Release 资产验收分别标记；本清单不授权发标签或发布。
+- [ ] **候选包干净安装。** 在三平台用候选 SDK 和最终 wheel 各自从干净环境安装，不加载源码构建树 DLL/so/dylib。比对候选包声明的 C ABI（R06 为 3）、资产/实际加载库的哈希、COMMIT、可用后端；C/C++ 普通和显式组件查找/编译/运行，Python 3.12 与当前支持版本分别对真实目标烟测。Node.js/C#/Java/Rust/Go 以仓库声明支持的平台为准。CI 产物验收与正式 Release 资产验收分别标记；本清单不授权发标签或发布。
 
 ## 单条记录模板
 

@@ -1,5 +1,11 @@
 # API 迁移
 
+## Unreleased：C ABI 2 → 3（R06）
+
+`MaaWSFrameSampleInfo` 尾部追加 `native_sampled_at_ns`（u64）、`native_clock`（u32：0 未知、1 Windows QPC）和 `reserved`（u32，必须为零），结构大小因此改变。C ABI 和 SOVERSION 升至 3，函数名不变；`struct_size` 不能消除跨代布局不兼容。旧绑定必须调用 `MaaWSGetAbiVersion` 并在 ABI 不匹配时拒绝加载，不能只凭相同的函数名继续调用；更新绑定、头文件和库并成套重编译。软件版本暂为 3.0.0，将按发布策略另行提升，本变更尚未发布。
+
+Windows FramePool `SystemRelativeTime` 和 DXGI `LastPresentTime` 归一化为单调 QPC 纳秒；零、无效或仅指针更新时为未知。其他后端和自定义来源为未知，缓存保留原始元数据；PipeWire 没有变更。原生时间并非应用渲染或内容变化时间。库侧 `sampled_at_ns` / `timestamp_ns` 仍为后端读取前时间，`delivered_at_ns` 独立记录交付；`fresh_only` / `max_sample_age_ns` 仍按既有库侧时间语义工作。详见[集成契约](INTEGRATION.md)。
+
 ## 3.0.0：SDK/绑定升级，C ABI 保持 2
 
 3.0.0 按软件 MAJOR 发布；原 C ABI 2 的结构布局、旧入口与默认策略兼容。

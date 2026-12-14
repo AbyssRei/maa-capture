@@ -1,6 +1,6 @@
 # maa-capture Python
 
-[maa-capture](https://github.com/AbyssRei/maa-capture) 的 ABI 2 绑定，Python 3.12+，仅依赖标准库。
+[maa-capture](https://github.com/AbyssRei/maa-capture) 的 ABI 3 绑定，Python 3.12+，仅依赖标准库。
 
 ```python
 from maa_capture import Manager, MonitorTarget, monitors, runtime_info
@@ -46,7 +46,7 @@ with Manager(target=CustomTarget("example")) as manager:
 `close()` 可重复，关闭后操作抛 RuntimeError；`inactive()` 释放当前资源，再次使用须 connect。
 
 `set_lib_path(path)` / `MAA_WS_LIB` 指定文件或目录；`lib_path()` 报告已知实际路径，
-系统搜索无法定位时为 None。加载首先验证 ABI 2，再配置所有必需符号；混装直接拒绝。
+系统搜索无法定位时为 None。加载首先验证 ABI 3，再配置所有必需符号；混装直接拒绝。
 不再提供 DLL 旧别名、hwnd 推断目标或分步来源 setter。
 
 聚合 wheel 内置 Windows x64、Linux x64、macOS ARM64 原生库及对应构建清单。

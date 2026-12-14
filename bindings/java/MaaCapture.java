@@ -60,7 +60,7 @@ public final class MaaCapture extends NativeTypes {
     }
     public static MaaWSMethodBehavior methodBehavior(long method){
         var api=Native.load("maa-capture",Api.class);
-        if(api.MaaWSGetAbiVersion()!=2||(api.MaaWSGetApiFeatures()&64)==0)throw new UnsupportedOperationException("Native library does not support method behavior queries");
+        if(api.MaaWSGetAbiVersion()!=3||(api.MaaWSGetApiFeatures()&64)==0)throw new UnsupportedOperationException("Native library does not support method behavior queries");
         var behavior=sized(new MaaWSMethodBehavior());var error=sized(new MaaWSError());
         if(api.MaaWSGetMethodBehavior(method,behavior,error)==0)throw new IllegalArgumentException(text(error.message));return behavior;
     }
@@ -87,7 +87,7 @@ public final class MaaCapture extends NativeTypes {
         public Manager(MaaWSCaptureTarget target,long methods,boolean framepoolCache,CapturePolicy policy) {
             if(!Platform.isWindows()||!Platform.ARCH.equals("x86-64"))throw new UnsupportedOperationException("Java binding supports Windows x64");
             api=Native.load("maa-capture",Api.class,Map.of(Library.OPTION_STRING_ENCODING,"UTF-8"));
-            if(api.MaaWSGetAbiVersion()!=2)throw new IllegalStateException("maa-capture binding requires ABI 2");
+            if(api.MaaWSGetAbiVersion()!=3)throw new IllegalStateException("maa-capture binding requires ABI 3");
             features=api.MaaWSGetApiFeatures();
             var library=NativeLibrary.getInstance("maa-capture");
             for(String symbol:new String[]{"MaaWSManagerCreate","MaaWSManagerDestroy","MaaWSManagerConnect","MaaWSManagerScreencap","MaaWSFrameGetImage","MaaWSFrameGetInfo","MaaWSFrameDestroy","MaaWSManagerRegisterCustomUnit","MaaWSManagerGetLastError","MaaWSManagerInactive"})

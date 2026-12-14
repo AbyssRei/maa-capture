@@ -97,12 +97,12 @@ jobs:
           if ($LASTEXITCODE) { throw 'Python 3.12 regression failed' }
       - uses: actions/setup-python@v7
         with: {python-version: '3.x'}
-      - name: Original ABI 2 C consumer
+      - name: ABI 2 C caller and short-struct rejection
         run: |
           cmake --install build --config Release --prefix build-compat-install
           if ($LASTEXITCODE) { throw 'Install failed' }
           python scripts/check-legacy-c-consumer.py --prefix build-compat-install
-          if ($LASTEXITCODE) { throw 'Original C caller compatibility failed' }
+          if ($LASTEXITCODE) { throw 'ABI 2 rejection regression failed' }
       - name: Binding syntax and type checks
         run: |
           cargo check --locked --manifest-path bindings/rust/Cargo.toml --examples

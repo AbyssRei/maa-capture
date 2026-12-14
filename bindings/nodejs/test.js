@@ -12,7 +12,7 @@ try{
     assert(manager.registerCustomUnit('test',{screencap:()=>providerFrame('test',Buffer.from([10,20,30,255]),1,1),inactive:()=>++stopped}));
     assert(manager.connect());
     const first=manager.screencap();assert.deepEqual(first.image.data,Buffer.from([10,20,30]));assert.equal(first.source.source_key,'test');
-    assert.equal(Number(first.sample.sample_id),0);assert.equal(Number(first.sample.sampled_at_ns),0);
+    assert.equal(Number(first.sample.sample_id),0);assert.equal(Number(first.sample.sampled_at_ns),0);assert.equal(Number(first.sample.native_sampled_at_ns),0);assert.equal(first.sample.native_clock,0);assert.equal(first.sample.reserved,0);
     manager.inactive();manager.inactive();assert.equal(stopped,1);
 }finally{manager.close();manager.close();}
 
@@ -96,7 +96,7 @@ test('report a failed pixel release and retry during inactive',()=>{
         assert.deepEqual(m.lastCallbackErrors(),[]);
     }finally{try{m.close();}finally{koffi.free=free;}}
 });
-console.log('Node.js ABI 2 OK');
+console.log('Node.js ABI 3 OK');
 let advanced;
 try{advanced=new Manager({target:customTarget('test'),policy:{connectTimeoutNs:1000000000n}});}
 catch(e){if(!e.message.includes('does not support advanced'))throw e;}

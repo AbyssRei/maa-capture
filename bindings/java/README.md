@@ -1,4 +1,4 @@
-# Java（Windows x64，ABI 2）
+# Java（Windows x64，ABI 3）
 
 运行 JNA 示例：
 

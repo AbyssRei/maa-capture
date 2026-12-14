@@ -1,6 +1,6 @@
-# 语言绑定支持范围（ABI 2）
+# 语言绑定支持范围（ABI 3）
 
-所有绑定均已改为显式目标和独立帧；没有 ABI 1 回退或旧签名路径。
+所有绑定均使用显式目标和独立帧；只接受 ABI 3，在调用新签名前拒绝 ABI 1 和 ABI 2。
 
 | 绑定 | 声明的运行平台 | 已封装接口 |
 |---|---|---|
@@ -16,9 +16,9 @@
 可从 C/Python 获取 monitor key 后传给这些绑定的显式 monitor 目标。
 结构声明由 `scripts/generate-ffi.py` 从 C 头生成，修改契约后重新生成并检查。
 
-未发布扩展：六语言绑定支持显式 FramePool 缓存策略及独立帧采样信息，先探测功能位再解析新符号。
-旧 ABI 2 库的默认路径仍可用，采样信息为未知；请求缓存明确失败。开关与标记语义见
-[集成契约](../docs/INTEGRATION.md)。C++ SDK 的类布局变化要求成套重编译，旧 C 结构布局不变。
+六语言绑定支持显式 FramePool 缓存策略及独立帧采样信息，先探测功能位再解析新符号。
+ABI 3 采样信息追加 `native_sampled_at_ns`、`native_clock` 和保留字段 `reserved`；时间戳为 0 表示未知，时钟 0 为未知、1 为 Windows QPC。内置采集器显式填写这些字段，自定义来源可能为未知。开关与标记语义见
+[集成契约](../docs/INTEGRATION.md)。C++ SDK 的类布局变化要求成套重编译，ABI 2 C 结构也不兼容。
 六语言还提供独立高级策略、行为查询与取消句柄；旧库缺少这些功能时明确拒绝。
 取消句柄独立于 Manager，须按对应绑定的 close/Dispose/AutoCloseable/Drop 契约释放。
 
@@ -46,5 +46,5 @@ Go `test/`、Rust `examples/demo.rs`，全部测试自定义来源的创建/取�
 先构建原生库并把 DLL 目录加入 PATH。Go/Node 支持 `MAA_WS_LIB`；
 Rust 链接时把 import library 目录加入 LIB，Java 可通过 jna.library.path 指定目录。
 
-ABI 查询必须先于任何新签名调用。C++ 和 C 示例先检查 `MaaWSGetAbiVersion()==2`。
+ABI 查询必须先于任何新签名调用；调用方应检查 `MaaWSGetAbiVersion()==3`。
 重新编译是强制要求；本轮没有历史结构布局兼容承诺。

@@ -113,3 +113,23 @@ cmake --build build --config Release --parallel
 
 - FramePool 开 DLL SHA-256：`6bddbe9a6ffe9203008843557b535cebba1b32ba9b292a4f1b89c4fb1cab2bb8`
 - FramePool 关 DLL SHA-256：`3fe8df5c71b2a156232f91e3b9b201d071c7f39fa9787417bbdd3b82d9c982cc`
+
+## R06 Linux ABI 3 交叉构建与 WSL2 验证（2026-12-14）
+
+本节独立于上面的 ABI 2 历史结果。基线为 `1c99b891cc4143f0d661001e661d1df74d0d51ed`，构建包含未提交的 R06 改动，清单提交号带 `-dirty`。软件版本为 3.0.0，C ABI 为 3。这是本地开发验证，不是正式 SDK 或发布资产。
+
+在 Windows x64 主机使用 CMake 4.4.3、Ninja、Zig 0.17.0（Clang 22.1.8）交叉构建 Linux x86_64 Release，目标为 `x86_64-linux-gnu.2.34`。运行环境为 AlmaLinux 10 / WSL2（内核 `6.18.33.2-microsoft-standard-WSL2`，glibc 2.39，Python 3.12.13）。显式设置 `MWS_ENABLE_PIPEWIRE=OFF`、`MWS_ENABLE_WLR=OFF`；清单确认两项均未编入。原生回归直接运行五个与 CTest 对应的 Linux ELF 测试程序，未启动桌面或截图会话。
+
+| 检查（每项 1 轮） | 结果与证据 |
+| --- | --- |
+| 原生回归 | **5/5**。`native_api`、`capture_contracts`、`sample_clock`、`cancel_epoch`、`frame_allocation` 通过。时钟夹具验证了库侧取样时间不变、原生时间独立、回放保留原值、下一未知帧不继承前值；夹具不代表 Linux 后端已提供原生采样时间。 |
+| C / C++ 示例及安装消费者 | 示例 **2/2**；普通包查找与显式组件查找 **2/2**。消费者的 ELF `NEEDED` 和库的 `SONAME` 均为 `libmaa-capture.so.3`；`ldd` 确认两套安装消费者实际解析到安装目录。版本文件、代际加载名、未版本化文件的内容及构建清单哈希一致，运行时查询返回 ABI 3。 |
+| 旧 C 调用方 | **2/2**。用基线 ABI 2 头重新链接后，原样例经版本保护退出 1；独立短结构用例绕过版本保护后，采样查询仍返回失败且缓冲区（含哨兵）不变。验证的是拒绝，不是跨代兼容。 |
+| Python 源码绑定及离线 wheel | 源码绑定 **18/18**，干净虚拟环境 **18/18**。安装时不访问索引，运行时不设置库路径覆盖；确认加载虚拟环境内 wheel 自带的 Linux ELF。wheel 包含真实 Windows DLL 与 Linux ELF，macOS 条目仅为不可运行的验证夹具，不能作为三平台候选包。 |
+| 解包 SDK 加载名检查 | 真实 Linux 安装库通过。正确 install name 的 ARM64 Mach-O 夹具通过；错配 ELF SONAME、错配 Mach-O install name、代际加载文件内容错误三种负例均被拒绝。Mach-O 只用 LLVM 读取，没有在 macOS 执行。 |
+
+Linux 库 SHA-256：`5d1ef361be85d220409ee1b0bb74ad5fc1104ee873d85cc10df0518ce68e853c`。本地 wheel 夹具 SHA-256：`2f52cf7f05f1d38147adbf8e8d7a9a99b1489c7093c993572e4266dfc202ad1a`。
+
+复跑时分别配置普通与 `-DMWS_TEST_PACKAGE_COMPONENTS=ON` 的安装消费者；用 `objdump -p` 查 ELF `SONAME` / `NEEDED`，再用 `ldd` 确认实际解析路径。详细入口见[构建说明](BUILDING.md)。本机临时目录 `maa-r06-linux.IFgG0v` 的证据不随仓库分发：`configure.log`、`build.log`、`elf-loader.log`、`wsl-tests-rerun.log`、`install-runtime-rerun.log`、`legacy-runtime-rerun.log`、`wheel-runtime-rerun.log` 和 `maa-capture-build-Release.json`。
+
+**仍未验证：**启用 PipeWire/Wlr 的 Linux 构建及真实 Wayland 桌面、Portal 授权与回放/失效路径；macOS 原生 SDK 构建、`otool` 原生检查与运行；R06 提交后的三平台 CI 和正式发布资产。相关[实机验收项](NATIVE_ACCEPTANCE_CHECKLIST.md)保持未勾选。

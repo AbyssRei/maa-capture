@@ -2,7 +2,7 @@
 export type CaptureTarget = Readonly<{type:1;source_key:string}|{type:2;platform:1;window_id:bigint;process_id:bigint}|{type:5;scope:number;source_key:string}>;
 export interface Image {readonly width:number;readonly height:number;readonly channels:number;readonly step:number|bigint;readonly data:Buffer}
 export interface SourceInfo {readonly struct_size:number;readonly target_type:number;readonly scope:number;readonly source_key:string;readonly frame_id?:number|bigint;readonly verification?:number;readonly [key:string]:unknown}
-export interface FrameSampleInfo {readonly flags:number;readonly sample_id:number|bigint;readonly sampled_at_ns:number|bigint;readonly delivered_at_ns:number|bigint;readonly session_id:number|bigint}
+export interface FrameSampleInfo {readonly flags:number;readonly sample_id:number|bigint;readonly sampled_at_ns:number|bigint;readonly delivered_at_ns:number|bigint;readonly session_id:number|bigint;readonly native_sampled_at_ns:number|bigint;readonly native_clock:number;readonly reserved:number}
 export interface CaptureFrame {readonly image:Image;readonly source:SourceInfo;readonly sample?:FrameSampleInfo}
 export interface CapturePolicy {framepoolCache?:boolean;dxgiCache?:boolean;strictBackground?:boolean;freshOnly?:boolean;diagnostics?:boolean;maxSampleAgeNs?:number|bigint;connectTimeoutNs?:number|bigint;captureTimeoutNs?:number|bigint;firstFrameTimeoutNs?:number|bigint}
 export function methodBehavior(method:number|bigint):Readonly<{method:number|bigint;flags:number|bigint}>;

@@ -65,6 +65,9 @@ public ulong sample_id;
 public ulong sampled_at_ns;
 public ulong delivered_at_ns;
 public ulong session_id;
+public ulong native_sampled_at_ns;
+public uint native_clock;
+public uint reserved;
 }
 [StructLayout(LayoutKind.Sequential)] public struct MaaWSMonitorInfo {
 public uint struct_size;

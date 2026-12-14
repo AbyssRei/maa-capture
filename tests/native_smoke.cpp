@@ -245,12 +245,12 @@ static bool deadline_isolation(const MaaWSCaptureOptions& options, bool timeout_
 }
 
 int main() {
-    if (MaaWSGetAbiVersion() != 2) return 1;
+    if (MaaWSGetAbiVersion() != 3) return 1;
 #if defined(_WIN32)
     if (bool(MaaWSManagerGetAvailableMethods() & MAA_WS_METHOD_FRAMEPOOL) != bool(MWS_FRAMEPOOL_AVAILABLE)) return 1;
 #endif
     MaaWSRuntimeInfo runtime {}; runtime.struct_size = sizeof(runtime);
-    if (!MaaWSGetRuntimeInfo(&runtime) || runtime.abi_version != 2) return 2;
+    if (!MaaWSGetRuntimeInfo(&runtime) || runtime.abi_version != 3) return 2;
     MaaWSCaptureOptions options {}; options.struct_size = sizeof(options); options.target.struct_size = sizeof(options.target);
     options.target.type = MAA_WS_TARGET_CUSTOM; options.target.scope = MAA_WS_SCOPE_UNKNOWN; std::strcpy(options.target.source_key, "test");
     MaaWSError error {}; error.struct_size = sizeof(error);
@@ -288,5 +288,5 @@ int main() {
     if (!provider_error_fields(options)) return 10;
     if (!deadline_isolation(options, false)) return 11;
     if (!deadline_isolation(options, true)) return 12;
-    std::puts("ABI 2: frame lifetime, provider validation, callback cancellation and cross-operation deadlines OK");
+    std::puts("ABI 3: frame lifetime, provider validation, callback cancellation and cross-operation deadlines OK");
 }

@@ -43,10 +43,7 @@ ctest --test-dir build-desktop -C Release --output-on-failure
 
 这会将 windows_desktop 加入 CTest；无交互桌面的 CI 保持默认 OFF。
 桌面测试父进程的 180 秒超时是测试保护，不代表库支持硬取消。
-新 Python 绑定与旧 ABI 2 库的兼容性可使用
-`python bindings/python/tests/test_old_library.py <旧库绝对路径>` 验证；新缓存策略必须明确拒绝。
-安装后可用 `python scripts/check-legacy-c-consumer.py --prefix <安装目录>` 编译原始 ABI 2 C 头与调用方，
-与当前动态库链接运行。原始引用需要在本地 Git 对象库中（默认固定到 2.0.0 基线提交）。
+ABI 3 的 [Python 旧库回归](../bindings/python/tests/test_old_library.py)以 ABI 2 原生库为输入，确认新绑定在初始化前拒绝旧库。[旧 C 调用方回归](../scripts/check-legacy-c-consumer.py)以 ABI 3 安装目录为输入，确认 ABI 2 调用方拒绝新库；若绕过版本检查，新的帧采样查询仍拒绝旧尺寸，且不写入旧缓冲。两项均不表示 ABI 2 与 ABI 3 可以混用。
 `maa_capture_desktop --soak-seconds 120 --output <新目录>` 另外执行持续流及句柄/GDI 对象稳定性检查；
 这不是 Qt 应用 QThread 或冻结包的验收。
 当前持续流组合启用缓存（可用时）、严格后台、限量诊断、5 秒采样年龄/连接/首帧预算和 500ms 取图预算。

@@ -64,6 +64,9 @@ sample_id: 'uint64',
 sampled_at_ns: 'uint64',
 delivered_at_ns: 'uint64',
 session_id: 'uint64',
+native_sampled_at_ns: 'uint64',
+native_clock: 'uint32',
+reserved: 'uint32',
 });
 const MaaWSMonitorInfo = koffi.struct('MaaWSMonitorInfo', {
 struct_size: 'uint32',

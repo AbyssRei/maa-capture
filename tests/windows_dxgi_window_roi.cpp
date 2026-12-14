@@ -85,10 +85,13 @@ bool check_frame(MaaWSFrameHandle frame, HWND target, const char* label,
     image = {sizeof(MaaWSImageView)};
     if (!MaaWSFrameGetImage(frame, &image) || !MaaWSFrameGetInfo(frame, &source) ||
         !MaaWSFrameGetSampleInfo(frame, &sample)) return false;
-    std::printf("%s: %ux%u step=%llu bytes=%llu flags=0x%x sample=%llu session=%llu\n", label,
+    std::printf("%s: %ux%u step=%llu bytes=%llu flags=0x%x sample=%llu session=%llu native_ns=%llu clock=%u\n", label,
         image.width, image.height, static_cast<unsigned long long>(image.step),
         static_cast<unsigned long long>(image.data_size), sample.flags,
-        static_cast<unsigned long long>(sample.sample_id), static_cast<unsigned long long>(sample.session_id));
+        static_cast<unsigned long long>(sample.sample_id), static_cast<unsigned long long>(sample.session_id),
+        static_cast<unsigned long long>(sample.native_sampled_at_ns), sample.native_clock);
+    if (sample.reserved || sample.native_clock != (sample.native_sampled_at_ns
+        ? MAA_WS_NATIVE_CLOCK_WINDOWS_QPC : MAA_WS_NATIVE_CLOCK_UNKNOWN)) return false;
     if (!image.data || image.width != width || image.height != height || image.channels != 3 ||
         image.step != width * 3 || image.data_size != width * height * 3 ||
         source.native_id != reinterpret_cast<uintptr_t>(target) || source.process_id != GetCurrentProcessId() ||
@@ -147,6 +150,10 @@ int exercise(HWND target, std::promise<void>& first_ready, std::future<void> pai
             fresh_sample.sample_id <= first_sample.sample_id || fresh_sample.session_id != first_sample.session_id ||
             fresh_sample.delivered_at_ns < fresh_sample.sampled_at_ns) return 8;
         if (pixels_match(fresh_view, new_bgr)) {
+            if (fresh_sample.native_clock != MAA_WS_NATIVE_CLOCK_WINDOWS_QPC || !fresh_sample.native_sampled_at_ns) {
+                std::fputs("DXGI repaint did not report a native present time.\n", stderr);
+                return 8;
+            }
             std::swap(fresh.handle, candidate.handle);
             blue_seen = true;
             break;
@@ -176,6 +183,7 @@ int exercise(HWND target, std::promise<void>& first_ready, std::future<void> pai
         if (sample.flags == MAA_WS_SAMPLE_REUSED) {
             if (sample.sample_id != fresh_sample.sample_id || sample.session_id != fresh_sample.session_id ||
                 sample.sampled_at_ns != fresh_sample.sampled_at_ns || sample.delivered_at_ns <= fresh_sample.delivered_at_ns ||
+                sample.native_sampled_at_ns != fresh_sample.native_sampled_at_ns || sample.native_clock != fresh_sample.native_clock ||
                 std::memcmp(image.data, fresh_view.data, static_cast<size_t>(image.data_size)) != 0) return 11;
             MaaWSManagerDestroy(manager.handle);
             manager.handle = nullptr;
@@ -219,6 +227,7 @@ int controlled_replay(HWND target) {
     if (!check_frame(&*replay, target, "controlled replay (timeout injected)", replay_sample, replay_view) ||
         replay_sample.flags != MAA_WS_SAMPLE_REUSED || replay_sample.sample_id != fresh_sample.sample_id ||
         replay_sample.session_id != fresh_sample.session_id || replay_sample.sampled_at_ns != fresh_sample.sampled_at_ns ||
+        replay_sample.native_sampled_at_ns != fresh_sample.native_sampled_at_ns || replay_sample.native_clock != fresh_sample.native_clock ||
         replay_view.data == fresh_view.data || !pixels_match(replay_view, new_bgr)) return 14;
     backend.inactive();
     if (!pixels_match(replay_view, new_bgr) || !pixels_match(fresh_view, new_bgr)) return 14;

@@ -44,6 +44,8 @@ protected:
     MaaWSFrameInfo source_ {};
     uint64_t process_identity_ = 0;
     uint64_t capture_session_ = 1, next_sample_ = 0;
+    // Set only by the Windows backends for the image returned by capture_image().
+    uint64_t native_sampled_at_ns_ = 0;
     const bool cache_timeout_;
     std::optional<CaptureFrame> cached_frame_;
     std::shared_ptr<PseudoMinimizeHelper> window_lifetime_;
