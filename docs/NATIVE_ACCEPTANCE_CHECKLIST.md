@@ -1,6 +1,8 @@
 # 跨平台实机验收清单
 
-本清单用于执行和跟踪；通过范围以验证记录为准。基线 `a842ccd4` 的[三平台 CI](https://github.com/AbyssRei/maa-capture/actions/runs/49139132444)为 13 个任务通过、0 失败、2 个发布任务跳过；macOS 的 `sample_clock` 是确定性夹具，不是 ScreenCaptureKit 桌面验收。Windows 首轮结果见[双屏实机复验](CAPTURE_SOURCE_VALIDATION.md#windows-双屏实机复验2026-12-14)，Linux/macOS 的失效路径见[源码核对报告](NATIVE_BACKEND_SOURCE_REVIEW.md)。R06 的 [Linux 交叉构建与 WSL2 验证](CAPTURE_SOURCE_VALIDATION.md#r06-linux-abi-3-交叉构建与-wsl2-验证2026-12-14)覆盖公共接口、加载名、安装消费者和本地 wheel；PipeWire/Wlr 未编入，不能据此勾选 Linux 实机或三平台候选包验收。
+本清单用于执行和跟踪；通过范围以验证记录为准。R06 的 [ABI 3 三平台 CI](CAPTURE_SOURCE_VALIDATION.md#r06-abi-3-三平台-ci2026-12-14)为 13 个任务通过、0 失败、2 个发布任务跳过。Linux CI 编入了 PipeWire/Wlr，macOS CI 通过原生构建和 SDK/wheel 安装；两者都没有跑真实桌面，macOS 的 `sample_clock` 仍是确定性夹具。P0 实机和 P1 候选包的桌面烟测项保持未勾选。
+
+Windows 首轮结果见[双屏实机复验](CAPTURE_SOURCE_VALIDATION.md#windows-双屏实机复验2026-12-14)，Linux/macOS 的失效路径见[源码核对报告](NATIVE_BACKEND_SOURCE_REVIEW.md)。[Linux 交叉构建与 WSL2 验证](CAPTURE_SOURCE_VALIDATION.md#r06-linux-abi-3-交叉构建与-wsl2-验证2026-12-14)另有公共接口、加载名、安装消费者和本地 wheel 的证据；该本地构建未编入 PipeWire/Wlr，不与无桌面 CI 或实机结果混算。
 
 ## 怎么执行和判定
 

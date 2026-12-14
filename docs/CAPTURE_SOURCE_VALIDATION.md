@@ -132,4 +132,18 @@ Linux 库 SHA-256：`5d1ef361be85d220409ee1b0bb74ad5fc1104ee873d85cc10df0518ce68
 
 复跑时分别配置普通与 `-DMWS_TEST_PACKAGE_COMPONENTS=ON` 的安装消费者；用 `objdump -p` 查 ELF `SONAME` / `NEEDED`，再用 `ldd` 确认实际解析路径。详细入口见[构建说明](BUILDING.md)。本机临时目录 `maa-r06-linux.IFgG0v` 的证据不随仓库分发：`configure.log`、`build.log`、`elf-loader.log`、`wsl-tests-rerun.log`、`install-runtime-rerun.log`、`legacy-runtime-rerun.log`、`wheel-runtime-rerun.log` 和 `maa-capture-build-Release.json`。
 
-**仍未验证：**启用 PipeWire/Wlr 的 Linux 构建及真实 Wayland 桌面、Portal 授权与回放/失效路径；macOS 原生 SDK 构建、`otool` 原生检查与运行；R06 提交后的三平台 CI 和正式发布资产。相关[实机验收项](NATIVE_ACCEPTANCE_CHECKLIST.md)保持未勾选。
+**本地未覆盖：**启用 PipeWire/Wlr 的 Linux 构建及真实 Wayland 桌面、Portal 授权与回放/失效路径；macOS 原生 SDK 构建、`otool` 检查与运行。其中构建和无桌面运行已由下方三平台 CI 补齐，桌面和正式发布资产仍未验收。
+
+## R06 ABI 3 三平台 CI（2026-12-14）
+
+提交 `af3b9b9bed2f6011bed70a35fbc3ec1a38a6541d` 推送 `main` 后，[GitHub Actions #49276422866](https://github.com/AbyssRei/maa-capture/actions/runs/49276422866) 于 11:41:33 UTC 结束：**13 个任务通过，0 个失败，2 个发布任务按预期跳过**。这是 C ABI 3、软件版本 3.0.0 的分支 CI，未打标签，未发布 GitHub Release 或 PyPI 包。
+
+| 平台（Release，各配置 1 轮） | 原生 CTest | SDK 与绑定证据 |
+| --- | --- | --- |
+| [Windows x64](https://github.com/AbyssRei/maa-capture/actions/runs/49276422866/job/151607652448) | FramePool 开 **8/8**，关 **7/7** | 六语言绑定运行检查与解包 SDK 消费通过。 |
+| [Linux x64](https://github.com/AbyssRei/maa-capture/actions/runs/49276422866/job/151607651976) | **5/5** | PipeWire 和 Wlr 均编入；解包 SDK 消费通过，ELF SONAME 验证为 `libmaa-capture.so.3`。 |
+| [macOS ARM64](https://github.com/AbyssRei/maa-capture/actions/runs/49276422866/job/151607652478) | **5/5** | 原生构建与解包 SDK 消费通过；`otool` 验证 Mach-O install name 为 `@rpath/libmaa-capture.3.dylib`。 |
+
+- 三平台均通过旧 ABI 2 C 调用方拒绝检查；绕过版本保护的短采样结构仍被拒绝，缓冲区不变。三平台从独立源码归档重建并运行安装消费者均通过。
+- 使用真实三平台二进制的聚合 wheel、sdist 及八项资产来源和 SHA-256 校验通过；最终 wheel 在三平台的 Python 3.12 和当前版上分别干净安装并运行绑定回归，共 **6/6** 个任务通过。此处不是上节含 macOS 夹具的本地 wheel。
+- **仍未验收：**Linux Wayland/Portal 真实桌面与授权、回放及会话失效，macOS ScreenCaptureKit 桌面权限和取图，以及正式发布资产。CI 的时钟夹具不验证真实桌面采样；[实机验收项](NATIVE_ACCEPTANCE_CHECKLIST.md)保持未勾选。
