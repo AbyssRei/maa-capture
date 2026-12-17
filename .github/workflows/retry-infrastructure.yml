@@ -1,0 +1,46 @@
+name: macOS runner 自动重试
+on:
+  workflow_run:
+    workflows: ['构建与发布']
+    types: [completed]
+    branches: [main]
+
+permissions: {}
+
+jobs:
+  retry:
+    if: >-
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.conclusion == 'failure' &&
+      github.event.workflow_run.path == '.github/workflows/build.yml' &&
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      github.event.workflow_run.run_attempt < 3
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    concurrency:
+      group: retry-infrastructure-${{ github.event.workflow_run.id }}
+      cancel-in-progress: false
+    permissions:
+      actions: write
+      checks: read
+      contents: read
+    steps:
+      # workflow_run uses the trusted default-branch SHA, never the triggering checkout.
+      - id: checkout
+        uses: actions/checkout@v7
+        timeout-minutes: 5
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          sparse-checkout: scripts/retry_infrastructure.py
+          sparse-checkout-cone-mode: false
+      - name: Report checkout failure
+        if: failure() && steps.checkout.outcome == 'failure'
+        run: |
+          echo 'Checkout failed. The retry controller did not start; no rerun was requested.' >> "$GITHUB_STEP_SUMMARY"
+      - name: Check runner annotations and retry eligible jobs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_RUN_ID: ${{ github.event.workflow_run.id }}
+          SOURCE_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+        run: python3 -I scripts/retry_infrastructure.py
