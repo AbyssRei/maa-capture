@@ -69,7 +69,7 @@ ABI 3 的 [Python 旧库回归](../bindings/python/tests/test_old_library.py)以
 
 每次 API 调用（包括 POST 及结果不明时的只读回查）以 60 秒和剩余预算中的较小值为超时上限。轮询间隔最多 30 秒，不超过剩余预算；若不足以完成规定的退避，不提前重跑。预算耗尽后停止发出请求并记录摘要。查询失败、HTTP 冲突或拒绝、轮询超时均写入 Job Summary，并以非零状态退出。POST 超时或响应不明时只回查一次源运行，记录观察到的尝试号和状态或回查失败，不重发请求；新尝试不一定由本控制器发起。是否通过以原「构建与发布」运行的最终结论为准。超限或控制任务报错后由维护者检查源运行，不会自动发布。
 
-离线回归：`python tests/test_retry_infrastructure.py`。调整主工作流名称、macOS 标签或矩阵名称时，同步更新触发条件、任务白名单和测试。真实 `workflow_run` 触发及令牌权限须在默认分支验证，离线测试不能替代远端验收。
+离线回归：`python tests/test_retry_infrastructure.py`。调整主工作流名称、macOS 标签或矩阵名称时，同步更新触发条件、任务白名单和测试。默认分支已实测 `workflow_run` 触发、内置令牌权限和一次重跑恢复三个任务，详见[自动重试实测记录](CAPTURE_SOURCE_VALIDATION.md#macos-runner-自动重试实测2026-12-17)。
 
 焦点干扰补测可运行 `maa_capture_desktop --focus-cycles 60 --output <新目录>`。
 每屏覆盖无切换、原最小化时序、切其他自有窗口、程序恢复目标与独立宿主线程；

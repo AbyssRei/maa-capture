@@ -147,3 +147,18 @@ Linux 库 SHA-256：`5d1ef361be85d220409ee1b0bb74ad5fc1104ee873d85cc10df0518ce68
 - 三平台均通过旧 ABI 2 C 调用方拒绝检查；绕过版本保护的短采样结构仍被拒绝，缓冲区不变。三平台从独立源码归档重建并运行安装消费者均通过。
 - 使用真实三平台二进制的聚合 wheel、sdist 及八项资产来源和 SHA-256 校验通过；最终 wheel 在三平台的 Python 3.12 和当前版上分别干净安装并运行绑定回归，共 **6/6** 个任务通过。此处不是上节含 macOS 夹具的本地 wheel。
 - **仍未验收：**Linux Wayland/Portal 真实桌面与授权、回放及会话失效，macOS ScreenCaptureKit 桌面权限和取图，以及正式发布资产。CI 的时钟夹具不验证真实桌面采样；[实机验收项](NATIVE_ACCEPTANCE_CHECKLIST.md)保持未勾选。
+
+## macOS runner 自动重试实测（2026-12-17）
+
+提交 `4f343438ac4de04afc052e986f8af3629e4b723b` 推送到 `main` 后，GitHub 托管 runner 发生真实分配故障。控制器仅发送一次重跑请求，三个受影响的任务全部恢复，未人工重跑、未更换提交。以下时间均为 UTC。
+
+| 时间 | 远端证据 |
+| --- | --- |
+| 15:47:31 | [主工作流第 1 次运行](https://github.com/AbyssRei/maa-capture/actions/runs/50088469286/attempts/1)中，macOS ARM64 源码包重建和 Python 3.12、3.x 两个最终 wheel 任务均被取消。三者均无 runner、零执行步骤，GitHub 错误注解为 `The job was not acquired by Runner of type hosted even after multiple attempts`。 |
+| 15:47:44 | `workflow_run` 触发的[自动重试控制器](https://github.com/AbyssRei/maa-capture/actions/runs/50092860583)识别出上述三个任务，开始等待 60 秒。 |
+| 15:48:45 | 控制器使用内置 `GITHUB_TOKEN` 请求重跑未通过任务，日志记录 `Requested attempt 2/3.`。 |
+| 15:59:21 | 控制器记录 `Attempt 2/3 concluded: success.`。[主工作流第 2 次运行](https://github.com/AbyssRei/maa-capture/actions/runs/50088469286/attempts/2)最终 **13 成功、0 失败、2 跳过**；跳过的是 `release` 和 `publish-pypi`。 |
+
+主工作流成功后，[后续重试工作流](https://github.com/AbyssRei/maa-capture/actions/runs/50095269193)按条件跳过，未发起第 3 次运行。本次验证了默认分支事件触发、令牌读取注解与请求重跑、多个任务合并重试及成功后停止。它不代表 macOS 桌面截图已验收。
+
+**仅本地验证：**[离线回归](../tests/test_retry_infrastructure.py) 25/25 通过。180 秒第二次退避、尝试次数上限、人工重跑竞争、API 异常及预算耗尽均未在本次远端运行触发；checkout 失败摘要只在本地模拟写入。触发条件和人工操作限制见[构建说明](BUILDING.md#macos-托管-runner-分配失败时的自动重试)。
