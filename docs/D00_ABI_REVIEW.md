@@ -66,7 +66,7 @@
 
 D05/D06：创建校验与实际候选构造使用相同的必要能力过滤条件，在试用前排除不合规方法；编入、可请求、连接成功和实机验收四者分开。新功能位值在接口冻结时分配，不能仅凭 ABI 4 推断具体后端支持。
 
-| 绑定 | 迁移检查点（待实施） |
+| 绑定 | 迁移检查点 |
 | --- | --- |
 | Python | ctypes 生成内嵌策略和采样类型，冻结对象暴露三态；明确 Portal 原件归调用方。 |
 | Node.js | Koffi 单一创建签名，TypeScript 具名选项与三态；拒绝不安全的 Number 纳秒值。 |
@@ -79,9 +79,25 @@ D05/D06：创建校验与实际候选构造使用相同的必要能力过滤条�
 
 ## ABI 4 开发库本地验证（2026-12-18）
 
-基于上述提交的未提交工作区。先用旧头构建新契约测试，MSVC 报 C2039（配置没有 `policy`），再切换实现。上文独立探针只使用冻结的 ABI 3 SDK，不能用新头覆盖基线。
+以下为基于 `07f9222e` 的首轮本地结果，早于审查修复和最终提交。先用旧头构建新契约测试，MSVC 报 C2039（配置没有 `policy`），再切换实现。上文独立探针只使用冻结的 ABI 3 SDK，不能用新头覆盖基线。
 
 - Windows x64 Release，FramePool ON/OFF，各运行一次 `ctest -C Release -LE desktop --output-on-failure`，8/8、7/7。安装式组件消费者各通过一次。各运行一次 `python scripts/check-legacy-c-consumer.py --prefix <安装目录>`，实际 25 个 MaaWS 导出，旧版本、832 B 配置及 56 B 采样输出均拒绝，短输出未写入。
 - 两套 DLL 分别通过 Python 19/19、Node 9/9、Go cgo 8/8、Rust 5/5（Debug 调用方）、Java 34 项检查和 C# 示例。Python 和 Node 另用真实 ABI 3 DLL 验证拒绝加载。TypeScript 严格检查通过。
 - Zig 交叉编译 Linux x64 Release（PipeWire/Wlr 均关闭），SONAME `libmaa-capture.so.4`；WSL 运行五个原生测试 5/5、Python 19/19。发布资产离线回归 9/9。
-- 本批未执行真实桌面、macOS、远端 CI 或最终聚合 wheel 安装。PipeWire 暂不编入，遮罩状态未知，显式 PipeWire 缓存和非零原生年龄上限均拒绝。未发布。
+- 首轮本地验证未执行真实桌面、macOS、远端 CI 或最终聚合 wheel 安装。PipeWire 暂不编入，遮罩状态未知，显式 PipeWire 缓存和非零原生年龄上限均拒绝。未发布。
+
+## ABI 4 三平台 CI（2026-12-18）
+
+`main` 推送 [1a9c5dd8](https://github.com/AbyssRei/maa-capture/commit/1a9c5dd8531c557f3273689990525fe028d029ae) 后，[GitHub Actions #50225788852](https://github.com/AbyssRei/maa-capture/actions/runs/50225788852) 首次运行即成功，无重试：13 项成功、0 项失败，`release` 和 `publish-pypi` 按分支规则跳过。以下为包含 R01–R04、S01 的提交结果，不替换前述历史数据。
+
+| 构建任务 | 原生 CTest（无桌面） | Python 源码绑定（3.12 / 3.x） |
+| --- | --- | --- |
+| [Windows x64](https://github.com/AbyssRei/maa-capture/actions/runs/50225788852/job/154903855032) | Release，FramePool ON 8/8、OFF 7/7 | ON 各 21/21；OFF 未单独运行 Python |
+| [Linux x64](https://github.com/AbyssRei/maa-capture/actions/runs/50225788852/job/154903854723) | 5/5 | 各 21/21 |
+| [macOS ARM64](https://github.com/AbyssRei/maa-capture/actions/runs/50225788852/job/154903855037) | 5/5 | 各 21/21 |
+
+- **C 接口与 SDK：** 三平台均核对 25 个 `MaaWS` 导出和同代调用，验证 ABI 3 调用方拒绝新库、旧配置拒绝及短采样输出不写入。三平台解包后消费 SDK 均成功；日志确认 Linux SONAME `libmaa-capture.so.4`、macOS install name `@rpath/libmaa-capture.4.dylib`。
+- **反向错代：** Windows 同代绑定运行通过；另从 `07f9222e` 构建真实 ABI 3 Release DLL（FramePool OFF），Python、Node.js、C#、Java、Rust、Go 六种 ABI 4 绑定均明确拒绝（6/6）。复跑步骤见[构建说明](BUILDING.md)。
+- **分发验证：** 三平台分别从独立源码包重建并运行安装消费者（3/3）。最终聚合 wheel 在三平台的 Python 3.12 和 3.x 上安装并运行（6/6），每次 21/21。
+
+第 0 批接口切换验收通过。上述结果仅覆盖该提交的 CI 候选产物，不是正式发布或真实桌面验收。PipeWire 未编入，D03 系统遮罩报告和 D04 原生年龄限制仍待后端实施。
