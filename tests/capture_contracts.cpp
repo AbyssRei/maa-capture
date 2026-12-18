@@ -313,7 +313,7 @@ static int enhancement_contracts() {
     freshness.deadline_ns=0;CHECK(!freshness.check(error)&&error.code==MAA_WS_DEADLINE_EXCEEDED);
     {
         int active=0;auto unit=std::make_shared<FakeUnit>(active);
-        CaptureOptions options{CaptureTarget::custom("test")};options.capture_timeout_ns=5000000;
+        CaptureOptions options{CaptureTarget::custom("test")};options.policy.capture_timeout_ns=5000000;
         ScreencapMgr manager(options);ScreencapMgrTestAccess::add(manager,"test",unit);
         CHECK(manager.connect()&&manager.screencap());unit->delay_ms=20;
         CHECK(!manager.screencap()&&manager.last_error().code==MAA_WS_DEADLINE_EXCEEDED&&!manager.connected()&&active==0);
@@ -321,13 +321,13 @@ static int enhancement_contracts() {
     {
         int active=0;auto a=std::make_shared<FakeUnit>(active),b=std::make_shared<FakeUnit>(active);
         a->delay_ms=b->delay_ms=30;
-        CaptureOptions options{CaptureTarget::custom("test")};options.connect_timeout_ns=40000000;
+        CaptureOptions options{CaptureTarget::custom("test")};options.policy.connect_timeout_ns=40000000;
         ScreencapMgr manager(options);ScreencapMgrTestAccess::add(manager,"a",a);ScreencapMgrTestAccess::add(manager,"b",b);
         CHECK(!manager.connect()&&manager.last_error().code==MAA_WS_DEADLINE_EXCEEDED&&active==0);
     }
     {
         int active=0;auto unit=std::make_shared<FakeUnit>(active);unit->delay_ms=20;
-        CaptureOptions options{CaptureTarget::custom("test")};options.first_frame_timeout_ns=1000000;
+        CaptureOptions options{CaptureTarget::custom("test")};options.policy.first_frame_timeout_ns=1000000;
         ScreencapMgr manager(options);ScreencapMgrTestAccess::add(manager,"test",unit);
         CHECK(!manager.connect()&&manager.last_error().code==MAA_WS_DEADLINE_EXCEEDED&&active==0);
     }
@@ -347,7 +347,8 @@ static int enhancement_contracts() {
     CHECK(MaaWSGetMethodBehavior(Method_PrintWindow,&behavior,&error)&&(behavior.flags&MAA_WS_BEHAVIOR_NO_ACTIVATE)&&(behavior.flags&MAA_WS_BEHAVIOR_UNCANCELLABLE_CALLS));
     CHECK(MaaWSGetMethodBehavior(Method_ScreenDC,&behavior,&error)&&(behavior.flags&MAA_WS_BEHAVIOR_MAY_ACTIVATE));
     CHECK(!MaaWSGetMethodBehavior(3,&behavior,&error)&&error.code==MAA_WS_INVALID_ARGUMENT);
-    static_assert(sizeof(MaaWSCapturePolicy)==16&&sizeof(MaaWSAdvancedCapturePolicy)==48);
+    static_assert(sizeof(MaaWSCapturePolicy) == 48 && offsetof(MaaWSCapturePolicy, max_native_sample_age_ns) == 16);
+    static_assert(sizeof(MaaWSFrameSampleInfo) == 64 && offsetof(MaaWSFrameSampleInfo, protected_content_status) == 56);
     CHECK(!MaaWSManagerGetCancellationHandle(nullptr)&&!MaaWSCancelRequest(nullptr));MaaWSCancelHandleDestroy(nullptr);
     return 0;
 }
@@ -358,8 +359,8 @@ static int unbind_interrupt(bool deadline, bool selected = false) {
     auto untouched = std::make_shared<FakeUnit>(active);
     CaptureOptions options {CaptureTarget::custom("test")};
     if (deadline) {
-        if (selected) options.capture_timeout_ns = 200'000'000;
-        else options.connect_timeout_ns = 200'000'000;
+        if (selected) options.policy.capture_timeout_ns = 200'000'000;
+        else options.policy.connect_timeout_ns = 200'000'000;
     }
     ScreencapMgr manager(options);
     ScreencapMgrTestAccess::add(manager, "a", unit);
@@ -498,8 +499,11 @@ int main(int argc, char** argv) {
     MaaWSError e {}; e.struct_size = sizeof(e);
     MaaWSMethodCapabilities c {}; c.struct_size = sizeof(c);
     CHECK(MaaWSGetMethodCapabilities(MAA_WS_METHOD_SCREENDC, &c, &e) && c.scopes == MAA_WS_SCOPE_WINDOW);
-    CHECK(!MaaWSGetMethodCapabilities(3, &c, &e) && e.code == MAA_WS_INVALID_ARGUMENT);
-    CHECK(!MaaWSGetMethodCapabilities(1ULL<<63, &c, &e));
+    const auto previous = c;
+    for (uint64_t invalid : {0ULL, 3ULL, 1ULL << 63}) {
+        CHECK(!MaaWSGetMethodCapabilities(invalid, &c, &e) && e.code == MAA_WS_INVALID_ARGUMENT);
+        CHECK(std::memcmp(&c, &previous, sizeof(c)) == 0);
+    }
     auto t = CaptureTarget::custom("test");
     CHECK(validate_options({t,0},e)); CHECK(!validate_options({t,1},e));
     t.window_id = 1; CHECK(!validate_options({t,0},e));
@@ -533,10 +537,31 @@ int main(int argc, char** argv) {
     invalid.source_key[0] = char(0xff);
     CHECK(!validate_options({invalid,0},e) && e.code == MAA_WS_INVALID_ARGUMENT);
     MaaWSCaptureOptions options {}; options.struct_size = sizeof(options);
-    static_assert(sizeof(MaaWSCaptureOptions)==832 && sizeof(MaaWSFrameInfo)==1584);
-    MaaWSCapturePolicy policy {sizeof(policy),0,2};
-    CHECK(!MaaWSManagerCreateWithPolicy(&options,&policy,&e) && e.code==MAA_WS_INVALID_ARGUMENT);
-    CHECK(!MaaWSManagerCreateWithPolicy(&options,nullptr,&e) && e.code==MAA_WS_INVALID_ARGUMENT);
+    static_assert(sizeof(MaaWSCaptureOptions) == 880 && offsetof(MaaWSCaptureOptions, policy) == 832 && sizeof(MaaWSFrameInfo) == 1584);
+    options.target = CaptureTarget::custom("test");
+    CHECK(!MaaWSManagerCreate(nullptr, &e) && e.code == MAA_WS_INVALID_ARGUMENT);
+    options.struct_size = 832;
+    CHECK(!MaaWSManagerCreate(&options, &e) && e.code == MAA_WS_INVALID_ARGUMENT);
+    options.struct_size = sizeof(options);
+    options.reserved = 1;
+    CHECK(!MaaWSManagerCreate(&options, &e) && e.code == MAA_WS_INVALID_ARGUMENT);
+    options.reserved = 0;
+    options.policy.flags = 64;
+    CHECK(!MaaWSManagerCreate(&options, &e) && e.code == MAA_WS_INVALID_ARGUMENT);
+    options.policy.flags = MAA_WS_POLICY_PIPEWIRE_CACHE;
+    CHECK(!MaaWSManagerCreate(&options, &e) && e.code == MAA_WS_UNSUPPORTED_OPTION);
+    options.policy.flags = 0;
+    options.policy.max_native_sample_age_ns = 1;
+    CHECK(!MaaWSManagerCreate(&options, &e) && e.code == MAA_WS_UNSUPPORTED_OPTION);
+    options.policy = {};
+    options.target = CaptureTarget::pipewire(-1, 1);
+#if defined(__linux__)
+    CHECK(!MaaWSManagerCreate(&options, &e) && e.code == MAA_WS_METHOD_UNAVAILABLE);
+#else
+    CHECK(!MaaWSManagerCreate(&options, &e) && e.code == MAA_WS_UNSUPPORTED_OPTION);
+#endif
+    CHECK(!(MaaWSManagerGetAvailableMethods() & MAA_WS_METHOD_PIPEWIRE));
+    CHECK(!(MaaWSGetApiFeatures() & (MAA_WS_FEATURE_PIPEWIRE_CACHE | MAA_WS_FEATURE_PROTECTED_CONTENT | MAA_WS_FEATURE_NATIVE_SAMPLE_AGE)));
     CHECK(!MaaWSFrameGetSampleInfo(nullptr,nullptr));
     options.target = CaptureTarget::monitor("missing"); options.methods = MAA_WS_METHOD_GDI;
     auto handle = MaaWSManagerCreate(&options,&e);

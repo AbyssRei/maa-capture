@@ -1,4 +1,4 @@
-"""ABI 3 manager. Every returned frame owns copied bytes and frozen metadata."""
+"""ABI 4 manager. Every returned frame owns copied bytes and frozen metadata."""
 from __future__ import annotations
 import ctypes as C
 from dataclasses import dataclass
@@ -44,11 +44,7 @@ def setup(lib):
     if features & 8:
         lib.MaaWSFrameGetSampleInfo.restype = MaaWSBool
         lib.MaaWSFrameGetSampleInfo.argtypes = [pointer,C.POINTER(F.MaaWSFrameSampleInfo)]
-    if features & 16:
-        lib.MaaWSManagerCreateWithPolicy.restype = pointer
-        lib.MaaWSManagerCreateWithPolicy.argtypes = [C.POINTER(F.MaaWSCaptureOptions),C.POINTER(F.MaaWSCapturePolicy),C.POINTER(F.MaaWSError)]
     for bit,name,result,args in (
-        (32,"MaaWSManagerCreateAdvanced",pointer,[C.POINTER(F.MaaWSCaptureOptions),C.POINTER(F.MaaWSAdvancedCapturePolicy),C.POINTER(F.MaaWSError)]),
         (64,"MaaWSGetMethodBehavior",MaaWSBool,[C.c_uint64,C.POINTER(F.MaaWSMethodBehavior),C.POINTER(F.MaaWSError)]),
         (128,"MaaWSManagerGetCancellationHandle",pointer,[pointer]),
         (128,"MaaWSCancelRequest",MaaWSBool,[pointer]),
@@ -207,33 +203,27 @@ class Manager:
     METHOD_PIPEWIRE = 64
     METHOD_WLR = 128
     METHOD_SCREENCAPTUREKIT = 256
-    def __init__(self, *, target: CaptureTarget, methods: int = 0, framepool_cache: bool = False, policy: CapturePolicy | None = None):
+    def __init__(self, options: CaptureOptions):
         self._handle = None
         self._callbacks = []
         self._callback_failures = []
-        options = _new(F.MaaWSCaptureOptions)
-        options.target = target_native(target)
-        options.methods = integer(methods)
+        if not isinstance(options, CaptureOptions):
+            raise TypeError("options must be CaptureOptions")
+        native = _new(F.MaaWSCaptureOptions)
+        native.target = target_native(options.target)
+        native.methods = integer(options.methods)
+        native.policy = policy_native(options.policy)
         self._lib = _loader.load()
-        if not isinstance(framepool_cache,bool):
-            raise TypeError("framepool_cache must be a bool")
         e = _new(F.MaaWSError)
-        if policy is not None:
-            native_policy = advanced_policy_native(policy,framepool_cache)
-            if not self._lib.MaaWSGetApiFeatures() & 32:
-                raise RuntimeError("Native library does not support advanced capture policies")
-            self._handle = self._lib.MaaWSManagerCreateAdvanced(C.byref(options),C.byref(native_policy),C.byref(e))
-        elif framepool_cache:
-            if not self._lib.MaaWSGetApiFeatures() & 16:
-                raise RuntimeError("Native library does not support FramePool caching")
-            policy = _new(F.MaaWSCapturePolicy)
-            policy.flags = 1
-            self._handle = self._lib.MaaWSManagerCreateWithPolicy(C.byref(options),C.byref(policy),C.byref(e))
-        else:
-            self._handle = self._lib.MaaWSManagerCreate(C.byref(options),C.byref(e))
+        features = self._lib.MaaWSGetApiFeatures()
+        if native.policy.max_native_sample_age_ns and not features & 16384:
+            raise RuntimeError("Native sample age policy is not available yet")
+        if native.policy.flags & 32 and not features & 4096:
+            raise RuntimeError("PipeWire caching is temporarily unavailable")
+        self._handle = self._lib.MaaWSManagerCreate(C.byref(native),C.byref(e))
         if not self._handle:
             raise CaptureException(from_native(e,CaptureError))
-        self.target = target
+        self.target = options.target
     @property
     def closed(self):
         return not self._handle
@@ -291,6 +281,8 @@ class Manager:
             if self._lib.MaaWSGetApiFeatures() & 8:
                 if not self._lib.MaaWSFrameGetSampleInfo(frame,C.byref(sample)):
                     raise RuntimeError("Invalid native sample metadata")
+                if not self._lib.MaaWSGetApiFeatures() & 8192:
+                    sample.protected_content_status = 0
             return CaptureFrame(Image(image.width,image.height,image.channels,image.step,C.string_at(image.data,image.data_size)),from_native(info,SourceInfo),from_native(sample,FrameSampleInfo))
         finally:
             if frame:

@@ -33,28 +33,22 @@ class MaaWSCaptureTarget(C.Structure):
         ('source_key', C.c_char * 512),
         ('socket_name', C.c_char * 256),
     ]
+class MaaWSCapturePolicy(C.Structure):
+    _fields_ = [
+        ('flags', C.c_uint64),
+        ('max_sample_age_ns', C.c_uint64),
+        ('max_native_sample_age_ns', C.c_uint64),
+        ('connect_timeout_ns', C.c_uint64),
+        ('capture_timeout_ns', C.c_uint64),
+        ('first_frame_timeout_ns', C.c_uint64),
+    ]
 class MaaWSCaptureOptions(C.Structure):
     _fields_ = [
         ('struct_size', C.c_uint32),
         ('reserved', C.c_uint32),
         ('target', MaaWSCaptureTarget),
         ('methods', C.c_uint64),
-    ]
-class MaaWSCapturePolicy(C.Structure):
-    _fields_ = [
-        ('struct_size', C.c_uint32),
-        ('reserved', C.c_uint32),
-        ('flags', C.c_uint64),
-    ]
-class MaaWSAdvancedCapturePolicy(C.Structure):
-    _fields_ = [
-        ('struct_size', C.c_uint32),
-        ('reserved', C.c_uint32),
-        ('flags', C.c_uint64),
-        ('max_sample_age_ns', C.c_uint64),
-        ('connect_timeout_ns', C.c_uint64),
-        ('capture_timeout_ns', C.c_uint64),
-        ('first_frame_timeout_ns', C.c_uint64),
+        ('policy', MaaWSCapturePolicy),
     ]
 class MaaWSMethodBehavior(C.Structure):
     _fields_ = [
@@ -74,6 +68,8 @@ class MaaWSFrameSampleInfo(C.Structure):
         ('native_sampled_at_ns', C.c_uint64),
         ('native_clock', C.c_uint32),
         ('reserved', C.c_uint32),
+        ('protected_content_status', C.c_uint32),
+        ('reserved2', C.c_uint32),
     ]
 class MaaWSMonitorInfo(C.Structure):
     _fields_ = [

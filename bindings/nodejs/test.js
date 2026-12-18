@@ -7,7 +7,8 @@ assert.throws(()=>new Manager({target:{type:2,platform:1,window_id:1e30}}),Range
 assert.throws(()=>new Manager({target:{type:5,source_key:'test',window_id:1}}),TypeError);
 let stopped=0;
 const manager=new Manager({target:customTarget('test')});
-assert.throws(()=>new Manager({target:customTarget('test'),framepoolCache:true}));
+assert.throws(()=>new Manager({target:customTarget('test'),framepoolCache:true}),TypeError);
+assert.throws(()=>new Manager({target:customTarget('test'),policy:{framepoolCache:true}}));
 try{
     assert(manager.registerCustomUnit('test',{screencap:()=>providerFrame('test',Buffer.from([10,20,30,255]),1,1),inactive:()=>++stopped}));
     assert(manager.connect());
@@ -96,11 +97,17 @@ test('report a failed pixel release and retry during inactive',()=>{
         assert.deepEqual(m.lastCallbackErrors(),[]);
     }finally{try{m.close();}finally{koffi.free=free;}}
 });
-console.log('Node.js ABI 3 OK');
-let advanced;
-try{advanced=new Manager({target:customTarget('test'),policy:{connectTimeoutNs:1000000000n}});}
-catch(e){if(!e.message.includes('does not support advanced'))throw e;}
-if(advanced){
+console.log('Node.js ABI 4 OK');
+assert.throws(()=>new Manager({target:customTarget('test'),policy:{maxNativeSampleAgeNs:1n}}),/not available/);
+assert.throws(()=>new Manager({target:customTarget('test'),policy:{pipewireCache:true}}),/temporarily unavailable/);
+assert.throws(()=>new Manager({target:customTarget('test'),policy:{maxSampleAgeNs:Number.MAX_SAFE_INTEGER+1}}),/Unsafe integer/);
+const old=process.env.MAA_WS_ABI3_LIB;
+if(old){
+    const result=require('node:child_process').spawnSync(process.execPath,['-e',"const {Manager,customTarget}=require('./index'); new Manager({target:customTarget('test')})"],{cwd:__dirname,env:{...process.env,MAA_WS_LIB:old},encoding:'utf8'});
+    assert.notEqual(result.status,0);assert.match(result.stderr,/Expected ABI 4, got 3/);
+}
+const advanced=new Manager({target:customTarget('test'),policy:{connectTimeoutNs:1000000000n}});
+{
     const signal=advanced.cancellationHandle();
     try{
         assert(!signal.request());

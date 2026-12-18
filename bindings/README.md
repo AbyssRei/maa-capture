@@ -1,6 +1,6 @@
-# 语言绑定支持范围（ABI 3）
+# 语言绑定支持范围（ABI 4）
 
-所有绑定均使用显式目标和独立帧；只接受 ABI 3，在调用新签名前拒绝 ABI 1 和 ABI 2。
+所有绑定均使用显式目标和独立帧；只接受 ABI 4，在调用新签名前拒绝其他代际。
 
 | 绑定 | 声明的运行平台 | 已封装接口 |
 |---|---|---|
@@ -16,10 +16,18 @@
 可从 C/Python 获取 monitor key 后传给这些绑定的显式 monitor 目标。
 结构声明由 `scripts/generate-ffi.py` 从 C 头生成，修改契约后重新生成并检查。
 
-六语言绑定支持显式 FramePool 缓存策略及独立帧采样信息，先探测功能位再解析新符号。
-ABI 3 采样信息追加 `native_sampled_at_ns`、`native_clock` 和保留字段 `reserved`；时间戳为 0 表示未知，时钟 0 为未知、1 为 Windows QPC。内置采集器显式填写这些字段，自定义来源可能为未知。开关与标记语义见
-[集成契约](../docs/INTEGRATION.md)。C++ SDK 的类布局变化要求成套重编译，ABI 2 C 结构也不兼容。
-六语言还提供独立高级策略、行为查询与取消句柄；旧库缺少这些功能时明确拒绝。
+创建 Manager 时只传一份 `CaptureOptions`。下表中的 `target` 为已构造的目标；省略方法和策略时使用自动选择和全零策略。缓存开关只属于 `policy`，不再接受顶层缓存参数。
+
+| 绑定 | 默认配置 |
+| --- | --- |
+| Python | `Manager(CaptureOptions(target=target))` |
+| Node.js / TypeScript | `new Manager({target})` |
+| C# | `new Manager(new CaptureOptions(target))` |
+| Java | `new MaaCapture.Manager(new MaaCapture.CaptureOptions(target))` |
+| Rust | `Manager::new(CaptureOptions::new(target))?` |
+| Go | `NewManager(CaptureOptions{Target: target})` |
+
+六语言绑定统一通过 `MaaWSManagerCreate` 传递嵌入配置的策略，旧创建入口和独立高级策略结构已删除。FramePool/DXGI 的原生时间已保留；新增的遮罩字段当前为未知。PipeWire、显式 PipeWire 缓存和严格原生年龄限制暂不可用。参见[集成契约](../docs/INTEGRATION.md)。
 取消句柄独立于 Manager，须按对应绑定的 close/Dispose/AutoCloseable/Drop 契约释放。
 
 ### 自定义 provider 的生命周期和错误
@@ -46,5 +54,5 @@ Go `test/`、Rust `examples/demo.rs`，全部测试自定义来源的创建/取�
 先构建原生库并把 DLL 目录加入 PATH。Go/Node 支持 `MAA_WS_LIB`；
 Rust 链接时把 import library 目录加入 LIB，Java 可通过 jna.library.path 指定目录。
 
-ABI 查询必须先于任何新签名调用；调用方应检查 `MaaWSGetAbiVersion()==3`。
+ABI 查询必须先于任何新签名调用；调用方应检查 `MaaWSGetAbiVersion()==4`。
 重新编译是强制要求；本轮没有历史结构布局兼容承诺。

@@ -99,12 +99,13 @@ jobs:
           if ($LASTEXITCODE) { throw 'Python 3.12 regression failed' }
       - uses: actions/setup-python@v7
         with: {python-version: '3.x'}
-      - name: ABI 2 C caller and short-struct rejection
+      - name: ABI 4 cutover and ABI 3 rejection
         run: |
           cmake --install build --config Release --prefix build-compat-install
           if ($LASTEXITCODE) { throw 'Install failed' }
-          python scripts/check-legacy-c-consumer.py --prefix build-compat-install
-          if ($LASTEXITCODE) { throw 'ABI 2 rejection regression failed' }
+          $fixture = if ($IsWindows) { @('--build-abi3', (Join-Path $env:RUNNER_TEMP 'abi3')) } else { @() }
+          python scripts/check-legacy-c-consumer.py --prefix build-compat-install @fixture
+          if ($LASTEXITCODE) { throw 'ABI 4 cutover regression failed' }
       - name: Binding syntax and type checks
         run: |
           cargo check --locked --manifest-path bindings/rust/Cargo.toml --examples
@@ -158,6 +159,13 @@ jobs:
               if ($LASTEXITCODE) { throw 'Go cgo runtime failed' }
             } finally { Pop-Location }
           } finally { $env:PATH=$savedPath; $env:LIB=$savedLib; $env:MAA_WS_LIB=$savedNative; $env:CGO_ENABLED=$savedCgo; $env:CC=$savedCC }
+      - name: Reject the frozen ABI 3 DLL in all six ABI 4 bindings
+        if: runner.os == 'Windows'
+        run: |
+          $env:LIB="$(Resolve-Path build/Release);$env:LIB"
+          $env:CC='clang -fuse-ld=lld'
+          $env:PATH="C:/Program Files/LLVM/bin;$env:PATH"
+          ./scripts/check-abi3-bindings.ps1 -NativeDir (Join-Path $env:RUNNER_TEMP 'abi3/sdk/bin')
       - name: Package SDK with binary manifest
         run: |
           python scripts/package-sdk.py --platform '${{ matrix.platform }}'

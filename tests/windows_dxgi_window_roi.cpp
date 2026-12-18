@@ -116,13 +116,12 @@ int exercise(HWND target, std::promise<void>& first_ready, std::future<void> pai
     options.target.window_id = reinterpret_cast<uintptr_t>(target);
     options.target.process_id = GetCurrentProcessId();
     options.methods = method;
-    MaaWSAdvancedCapturePolicy policy {};
-    policy.struct_size = sizeof(policy);
+    auto& policy = options.policy;
     policy.flags = MAA_WS_POLICY_DXGI_CACHE;
     // Permit the native two-second timeout to complete before the operation deadline.
     policy.connect_timeout_ns = policy.first_frame_timeout_ns = policy.capture_timeout_ns = 5'000'000'000ULL;
     MaaWSError error {sizeof(MaaWSError)};
-    Manager manager {MaaWSManagerCreateAdvanced(&options, &policy, &error)};
+    Manager manager {MaaWSManagerCreate(&options, &error)};
     if (!manager.handle) {
         std::fprintf(stderr, "DXGI manager creation: code=%u, %s\n", error.code, error.message);
         return 3;

@@ -1,9 +1,9 @@
-# ABI 3 集成契约（R06，未发布）
+# ABI 4 集成契约（未发布）
 
-R06 将 C ABI 和 SOVERSION 升至 3，函数名不变。绑定须先通过 `MaaWSGetAbiVersion` 检查代际并拒绝不匹配的库；ABI 2 绑定不能安全使用 ABI 3 的采样结构。软件版本暂保持 3.0.0，另按发布策略提升。
+C ABI 和 SOVERSION 为 4。绑定先通过 `MaaWSGetAbiVersion` 拒绝错代库，软件版本暂保持 3.0.0。仅使用 `MaaWSManagerCreate`，不得回退到旧入口。
 
 管理器创建时必须提交一个带标签的 CaptureTarget。monitor 使用设备 key，window 使用
-平台和 HWND/CGWindowID，可附进程 ID；PipeWire 和 Wlr 使用外部授权/会话配置，
+平台和 HWND/CGWindowID，可附进程 ID；Wlr 使用会话配置，PipeWire 在 D01/D02 完成前暂不可用，
 custom 使用 provider key 和范围声明。创建后目标与方法配置不可变，更换来源须重建。
 
 methods=0 由目标范围和编译能力派生候选。显式选择先逐位验证；
@@ -58,15 +58,15 @@ connect 成功后保留正式会话的独立首帧，首次 screencap 前复验�
 
 ### 显式 FramePool 缓存扩展
 
-旧 MaaWSCaptureOptions、MaaWSFrameInfo 的布局与精确 struct_size 检查不变，reserved 仍须为零。
+创建配置和采样信息须按本代大小初始化，保留字段为零。
 先查询 MaaWSGetApiFeatures：MAA_WS_FEATURE_SAMPLE_INFO 表示有帧取样信息查询；
 MAA_WS_FEATURE_FRAMEPOOL_CACHE 表示本构建支持显式 FramePool 缓存策略。
 未编入 FramePool 或其他平台不报告缓存能力，拒绝策略，不能静默忽略。
 
 ```c
-MaaWSCapturePolicy policy = {sizeof(MaaWSCapturePolicy), 0, MAA_WS_POLICY_FRAMEPOOL_CACHE};
-/* Only after checking ABI 3 and MAA_WS_FEATURE_FRAMEPOOL_CACHE. */
-MaaWSManagerHandle manager = MaaWSManagerCreateWithPolicy(&options, &policy, &error);
+/* After checking ABI 4 and MAA_WS_FEATURE_FRAMEPOOL_CACHE, with a valid window target. */
+options.policy.flags |= MAA_WS_POLICY_FRAMEPOOL_CACHE;
+MaaWSManagerHandle manager = MaaWSManagerCreate(&options, &error);
 MaaWSFrameSampleInfo sample = {0}; sample.struct_size = sizeof(sample);
 /* frame has independent ownership, including after manager destruction. */
 MaaWSFrameGetSampleInfo(frame, &sample);
@@ -87,24 +87,17 @@ session_id 是后端内部的会话代次，不用于跨 Manager 比较。
 自定义 provider 及尚未实现库侧取样信息的后端返回 UNKNOWN（取样序号/时间为零）；
 CONNECT_PENDING 与交付时间仍可记录。元数据随独立帧保存。
 
-ABI 3 的 `MaaWSFrameSampleInfo` 尾部追加 `native_sampled_at_ns`（u64）、`native_clock`（u32，0 为未知、1 为 Windows QPC）和 `reserved`（u32，必须为零）。Windows FramePool 的 `SystemRelativeTime` 和 DXGI 的 `LastPresentTime` 归一化为单调 QPC 纳秒；零值、无效时间或仅指针更新时原生时间未知。其他后端及自定义来源的原生时间未知；PipeWire 未做时间戳变更。缓存复用保留原样本的原生元数据。这不是应用渲染时间，也不证明内容发生变化；不能将它与库侧时间混为一谈。
+ABI 4 的 `MaaWSFrameSampleInfo` 保留 `native_sampled_at_ns`（u64）、`native_clock`（u32，0 为未知、1 为 Windows QPC）和 `reserved`（u32，必须为零）。Windows FramePool 的 `SystemRelativeTime` 和 DXGI 的 `LastPresentTime` 归一化为单调 QPC 纳秒；零值、无效时间或仅指针更新时原生时间未知。其他后端及自定义来源的原生时间未知。缓存复用保留原样本的原生元数据。这不是应用渲染时间，也不证明内容发生变化；不能将它与库侧时间混为一谈。
 
-Python 使用 Manager(..., framepool_cache=True)，返回 frame.sample；Node.js/C#/Java 使用 framepoolCache；
-Go 使用 NewManagerWithPolicy，Rust 使用 Manager::new_with_policy。绑定必须先检查 ABI，再探测功能位；
-ABI 不匹配时拒绝加载，不得回退到旧入口。
-C++ CaptureFrame、基类及 Manager 布局已改变，必须和当前 SDK 成套重新编译。
-Rust 的完整结构字面量须提供新增的 sample（或使用 CaptureFrame::provider），
-Go 应更新无键结构字面量或改用带字段名构造；这些公开 SDK/绑定变化按软件 MAJOR 发布。
+采样结构 `protected_content_status` 为 0（未知）、1（系统未报告遮罩）或 2（系统报告遮罩），`reserved2` 必须为零。当前未报告 `MAA_WS_FEATURE_PROTECTED_CONTENT`，状态始终为 0。未知不能推断内容完整。
 
-### 可选增强策略（E1–E5，未发布）
+### 内嵌策略
 
-高级入口 `MaaWSManagerCreateAdvanced` 使用独立的 `MaaWSAdvancedCapturePolicy`（48 字节）。
-原 `MaaWSCapturePolicy` 仍为 16 字节，原创建入口仍只接受原来的 FramePool 开关。
-先探测 `MAA_WS_FEATURE_ADVANCED_POLICY`，分别按 `DXGI_CACHE`、`STRICT_BACKGROUND`、
+`MaaWSCaptureOptions.policy` 是按值嵌入的 `MaaWSCapturePolicy`。清零即默认策略，无单独 `struct_size`。按 `DXGI_CACHE`、`STRICT_BACKGROUND`、
 `FRAME_FRESHNESS`、`DEADLINES`、`CANCELLATION` 功能位判断能力。缺能力明确拒绝，不静默降级。
 
 高级策略的 flags 为 `FRAMEPOOL_CACHE=1`、`DXGI_CACHE=2`、`STRICT_BACKGROUND=4`、
-`FRESH_ONLY=8`、`DIAGNOSTICS=16`。新鲜度和时限字段单位为单调纳秒，零表示不设限。
+`FRESH_ONLY=8`、`DIAGNOSTICS=16`、`PIPEWIRE_CACHE=32`。当前不提供 `MAA_WS_FEATURE_PIPEWIRE_CACHE` 或 `MAA_WS_FEATURE_NATIVE_SAMPLE_AGE`，请求 PipeWire 缓存或非零 `max_native_sample_age_ns` 返回 `UNSUPPORTED_OPTION`，不静默忽略。新鲜度和时限字段单位为单调纳秒，零表示不设限。
 所有配置创建后不可变。
 
 - DXGI 缓存仅在 `DXGI_ERROR_WAIT_TIMEOUT` 的无更新路径复用；access lost、权限、设备、输出/布局/窗口裁剪变化均不能回退。全输出或窗口裁剪都保留原采样元数据及本会话来源。默认 DXGI 仍在无更新时超时。
@@ -139,20 +132,19 @@ DIAGNOSTICS 增加结构化文本事件：候选冷启动耗时/单样本/失败
 原有日志接收器仍可关闭/接管日志。不记录图像或窗口标题。公开诊断查询 API 继续单独设计。
 
 ```python
-from maa_capture import CapturePolicy, Manager
-manager = Manager(target=target, policy=CapturePolicy(
+from maa_capture import CaptureOptions, CapturePolicy, Manager
+manager = Manager(CaptureOptions(target=target, policy=CapturePolicy(
     framepool_cache=True, strict_background=True,
     max_sample_age_ns=5_000_000_000,
     connect_timeout_ns=5_000_000_000, capture_timeout_ns=500_000_000,
-))
+)))
 signal = manager.cancellation_handle()  # 在宿主线程获取
 # 另一个线程可 signal.request()；完成竞争以调用的实际返回结果为准。
 signal.close()
 manager.close()
 ```
 
-其他绑定的高级策略为 Node.js `policy` 对象、C# `CapturePolicy`、Java `CapturePolicy`、
-Go `NewManagerAdvanced`、Rust `Manager::new_advanced`；六语言均保留旧默认构造路径。
+六种绑定创建 Manager 时只传一个 `CaptureOptions`。目标必填，方法掩码默认 0，策略默认全零。FramePool 缓存只能在策略中开启。各语言写法见[绑定说明](../bindings/README.md)。
 
 参考 [迁移表](API_MIGRATION.md)、[平台几何](SCREEN_CAPTURE.md) 和
 [公开 C 头](../include/maa-capture/MaaWSCustomScreencap.h)。

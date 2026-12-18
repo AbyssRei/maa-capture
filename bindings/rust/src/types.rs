@@ -38,29 +38,22 @@ pub socket_name: [u8; 256],
 }
 #[repr(C)]
 #[derive(Clone, Copy)]
+pub struct MaaWSCapturePolicy {
+pub flags: u64,
+pub max_sample_age_ns: u64,
+pub max_native_sample_age_ns: u64,
+pub connect_timeout_ns: u64,
+pub capture_timeout_ns: u64,
+pub first_frame_timeout_ns: u64,
+}
+#[repr(C)]
+#[derive(Clone, Copy)]
 pub struct MaaWSCaptureOptions {
 pub struct_size: u32,
 pub reserved: u32,
 pub target: MaaWSCaptureTarget,
 pub methods: u64,
-}
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct MaaWSCapturePolicy {
-pub struct_size: u32,
-pub reserved: u32,
-pub flags: u64,
-}
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct MaaWSAdvancedCapturePolicy {
-pub struct_size: u32,
-pub reserved: u32,
-pub flags: u64,
-pub max_sample_age_ns: u64,
-pub connect_timeout_ns: u64,
-pub capture_timeout_ns: u64,
-pub first_frame_timeout_ns: u64,
+pub policy: MaaWSCapturePolicy,
 }
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -82,6 +75,8 @@ pub session_id: u64,
 pub native_sampled_at_ns: u64,
 pub native_clock: u32,
 pub reserved: u32,
+pub protected_content_status: u32,
+pub reserved2: u32,
 }
 #[repr(C)]
 #[derive(Clone, Copy)]

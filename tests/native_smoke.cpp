@@ -188,14 +188,14 @@ static MaaWSBool late_frame(void* ptr, MaaWSFrameInput* frame, MaaWSError* error
     return capture(ptr, frame, error); // Valid frame, not a provider-reported timeout.
 }
 
-static bool deadline_isolation(const MaaWSCaptureOptions& options, bool timeout_a) {
+static bool deadline_isolation(MaaWSCaptureOptions options, bool timeout_a) {
     State state;
-    MaaWSAdvancedCapturePolicy policy {sizeof(policy)};
+    auto& policy = options.policy;
     policy.connect_timeout_ns = policy.first_frame_timeout_ns = policy.capture_timeout_ns =
         std::chrono::duration_cast<std::chrono::nanoseconds>(operation_budget).count();
     MaaWSError error {sizeof(error)};
     const std::unique_ptr<void, decltype(&MaaWSManagerDestroy)> manager(
-        MaaWSManagerCreateAdvanced(&options, &policy, &error), MaaWSManagerDestroy);
+        MaaWSManagerCreate(&options, &error), MaaWSManagerDestroy);
     // Only A's fresh frame is late; the connect sample and recovery samples are normal.
     const auto capture_a = [](void* ptr, MaaWSFrameInput* frame, MaaWSError* error) -> MaaWSBool {
         return static_cast<State*>(ptr)->captures == 1 ? late_frame(ptr, frame, error) : capture(ptr, frame, error);
@@ -245,12 +245,12 @@ static bool deadline_isolation(const MaaWSCaptureOptions& options, bool timeout_
 }
 
 int main() {
-    if (MaaWSGetAbiVersion() != 3) return 1;
+    if (MaaWSGetAbiVersion() != 4) return 1;
 #if defined(_WIN32)
     if (bool(MaaWSManagerGetAvailableMethods() & MAA_WS_METHOD_FRAMEPOOL) != bool(MWS_FRAMEPOOL_AVAILABLE)) return 1;
 #endif
     MaaWSRuntimeInfo runtime {}; runtime.struct_size = sizeof(runtime);
-    if (!MaaWSGetRuntimeInfo(&runtime) || runtime.abi_version != 3) return 2;
+    if (!MaaWSGetRuntimeInfo(&runtime) || runtime.abi_version != 4) return 2;
     MaaWSCaptureOptions options {}; options.struct_size = sizeof(options); options.target.struct_size = sizeof(options.target);
     options.target.type = MAA_WS_TARGET_CUSTOM; options.target.scope = MAA_WS_SCOPE_UNKNOWN; std::strcpy(options.target.source_key, "test");
     MaaWSError error {}; error.struct_size = sizeof(error);
@@ -265,7 +265,8 @@ int main() {
     MaaWSImageView a {}, b {}; a.struct_size = sizeof(a); b.struct_size = sizeof(b);
     MaaWSFrameSampleInfo sample {};sample.struct_size=sizeof(sample);
     ok = ok && MaaWSFrameGetSampleInfo(first,&sample) && sample.sample_id==0 && sample.sampled_at_ns==0
-        && sample.flags==MAA_WS_SAMPLE_CONNECT_PENDING && sample.delivered_at_ns>0;
+        && sample.flags==MAA_WS_SAMPLE_CONNECT_PENDING && sample.delivered_at_ns>0
+        && sample.protected_content_status == MAA_WS_PROTECTED_CONTENT_UNKNOWN && !sample.reserved && !sample.reserved2;
     ok = ok && MaaWSFrameGetImage(first,&a) && MaaWSFrameGetImage(second,&b) && a.data[0] == 10 && b.data[0] == 99 && a.step == 6 && a.channels == 3;
     state.wrong = true;
     MaaWSFrameHandle rejected = reinterpret_cast<void*>(1);
@@ -288,5 +289,5 @@ int main() {
     if (!provider_error_fields(options)) return 10;
     if (!deadline_isolation(options, false)) return 11;
     if (!deadline_isolation(options, true)) return 12;
-    std::puts("ABI 3: frame lifetime, provider validation, callback cancellation and cross-operation deadlines OK");
+    std::puts("ABI 4: frame lifetime, provider validation, callback cancellation and cross-operation deadlines OK");
 }

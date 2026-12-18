@@ -41,34 +41,26 @@ public byte[] socket_name = new byte[256];
 public MaaWSCaptureTarget() { super(); }
 public MaaWSCaptureTarget(Pointer p) { super(p); read(); }
 }
-@Structure.FieldOrder({"struct_size","reserved","target","methods"})
+@Structure.FieldOrder({"flags","max_sample_age_ns","max_native_sample_age_ns","connect_timeout_ns","capture_timeout_ns","first_frame_timeout_ns"})
+public static class MaaWSCapturePolicy extends Structure {
+public long flags;
+public long max_sample_age_ns;
+public long max_native_sample_age_ns;
+public long connect_timeout_ns;
+public long capture_timeout_ns;
+public long first_frame_timeout_ns;
+public MaaWSCapturePolicy() { super(); }
+public MaaWSCapturePolicy(Pointer p) { super(p); read(); }
+}
+@Structure.FieldOrder({"struct_size","reserved","target","methods","policy"})
 public static class MaaWSCaptureOptions extends Structure {
 public int struct_size;
 public int reserved;
 public MaaWSCaptureTarget target = new MaaWSCaptureTarget();
 public long methods;
+public MaaWSCapturePolicy policy = new MaaWSCapturePolicy();
 public MaaWSCaptureOptions() { super(); }
 public MaaWSCaptureOptions(Pointer p) { super(p); read(); }
-}
-@Structure.FieldOrder({"struct_size","reserved","flags"})
-public static class MaaWSCapturePolicy extends Structure {
-public int struct_size;
-public int reserved;
-public long flags;
-public MaaWSCapturePolicy() { super(); }
-public MaaWSCapturePolicy(Pointer p) { super(p); read(); }
-}
-@Structure.FieldOrder({"struct_size","reserved","flags","max_sample_age_ns","connect_timeout_ns","capture_timeout_ns","first_frame_timeout_ns"})
-public static class MaaWSAdvancedCapturePolicy extends Structure {
-public int struct_size;
-public int reserved;
-public long flags;
-public long max_sample_age_ns;
-public long connect_timeout_ns;
-public long capture_timeout_ns;
-public long first_frame_timeout_ns;
-public MaaWSAdvancedCapturePolicy() { super(); }
-public MaaWSAdvancedCapturePolicy(Pointer p) { super(p); read(); }
 }
 @Structure.FieldOrder({"struct_size","reserved","method","flags"})
 public static class MaaWSMethodBehavior extends Structure {
@@ -79,7 +71,7 @@ public long flags;
 public MaaWSMethodBehavior() { super(); }
 public MaaWSMethodBehavior(Pointer p) { super(p); read(); }
 }
-@Structure.FieldOrder({"struct_size","flags","sample_id","sampled_at_ns","delivered_at_ns","session_id","native_sampled_at_ns","native_clock","reserved"})
+@Structure.FieldOrder({"struct_size","flags","sample_id","sampled_at_ns","delivered_at_ns","session_id","native_sampled_at_ns","native_clock","reserved","protected_content_status","reserved2"})
 public static class MaaWSFrameSampleInfo extends Structure {
 public int struct_size;
 public int flags;
@@ -90,6 +82,8 @@ public long session_id;
 public long native_sampled_at_ns;
 public int native_clock;
 public int reserved;
+public int protected_content_status;
+public int reserved2;
 public MaaWSFrameSampleInfo() { super(); }
 public MaaWSFrameSampleInfo(Pointer p) { super(p); read(); }
 }

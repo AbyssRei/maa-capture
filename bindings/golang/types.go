@@ -33,25 +33,20 @@ Scope uint32
 Source_key [512]byte
 Socket_name [256]byte
 }
+type MaaWSCapturePolicy struct {
+Flags uint64
+Max_sample_age_ns uint64
+Max_native_sample_age_ns uint64
+Connect_timeout_ns uint64
+Capture_timeout_ns uint64
+First_frame_timeout_ns uint64
+}
 type MaaWSCaptureOptions struct {
 Struct_size uint32
 Reserved uint32
 Target MaaWSCaptureTarget
 Methods uint64
-}
-type MaaWSCapturePolicy struct {
-Struct_size uint32
-Reserved uint32
-Flags uint64
-}
-type MaaWSAdvancedCapturePolicy struct {
-Struct_size uint32
-Reserved uint32
-Flags uint64
-Max_sample_age_ns uint64
-Connect_timeout_ns uint64
-Capture_timeout_ns uint64
-First_frame_timeout_ns uint64
+Policy MaaWSCapturePolicy
 }
 type MaaWSMethodBehavior struct {
 Struct_size uint32
@@ -69,6 +64,8 @@ Session_id uint64
 Native_sampled_at_ns uint64
 Native_clock uint32
 Reserved uint32
+Protected_content_status uint32
+Reserved2 uint32
 }
 type MaaWSMonitorInfo struct {
 Struct_size uint32

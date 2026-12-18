@@ -6,7 +6,8 @@
 
 ## Unreleased
 
-- BREAKING CHANGE（R06）：C ABI 升至 3，SOVERSION 升至 3。`MaaWSFrameSampleInfo` 尾部追加 `native_sampled_at_ns`（u64）、`native_clock`（u32，0 未知、1 Windows QPC）及必须为零的 `reserved`（u32）；函数名不变，旧绑定必须通过 ABI 查询拒绝不匹配的库并升级。软件版本暂保持 3.0.0，按发布策略另行提升；本变更尚未发布。
+- BREAKING CHANGE：C ABI / SOVERSION 从 R06 开发基线 3 升至 4。统一 `MaaWSManagerCreate`，移除两个独立策略入口，策略嵌入配置；x64 创建配置 880 字节，采样信息 64 字节。六语言绑定和 SDK 须成套升级。软件版本另行提升。
+- PipeWire 暂停编入，等待 D01/D02 会话与缓存迁移。遮罩三态和原生年龄上限仅有接口：遮罩报告未知，不支持的策略请求明确拒绝。
 - Windows FramePool 的 `SystemRelativeTime` 和 DXGI 的 `LastPresentTime` 归一化为单调 QPC 纳秒；零、无效或仅指针更新时原生时间未知。其他后端和自定义来源的原生时间未知，缓存保留原始元数据；没有 PipeWire 时间戳变更。原生时间不是应用渲染时间或内容变化证明。
 - `sampled_at_ns` / `timestamp_ns` 仍为库侧读取前时间，`delivered_at_ns` 独立记录交付；`fresh_only` 和 `max_sample_age_ns` 继续使用既有库侧时间语义。
 

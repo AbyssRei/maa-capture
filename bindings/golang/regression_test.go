@@ -24,7 +24,7 @@ func useTestLibrary() {
 func TestCloseReleasesCallback(t *testing.T) {
 	useTestLibrary()
 	target, _ := CustomTarget("release", 8)
-	m, err := NewManager(target, 0)
+	m, err := NewManager(CaptureOptions{Target: target})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -57,7 +57,7 @@ func TestCloseReleasesCallback(t *testing.T) {
 func TestProviderLifecycle(t *testing.T) {
 	useTestLibrary()
 	target, _ := CustomTarget("life", 8)
-	m, err := NewManager(target, 0)
+	m, err := NewManager(CaptureOptions{Target: target})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -110,7 +110,7 @@ func TestProviderLifecycle(t *testing.T) {
 func TestCaptureAndInactiveDiagnostics(t *testing.T) {
 	useTestLibrary()
 	target, _ := CustomTarget("dual", 8)
-	m, err := NewManager(target, 0)
+	m, err := NewManager(CaptureOptions{Target: target})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -137,7 +137,7 @@ func TestCaptureAndInactiveDiagnostics(t *testing.T) {
 func TestCallbackPanicDiagnostics(t *testing.T) {
 	useTestLibrary()
 	target, _ := CustomTarget("panic", 8)
-	m, err := NewManager(target, 0)
+	m, err := NewManager(CaptureOptions{Target: target})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -165,7 +165,7 @@ func TestCallbackPanicDiagnostics(t *testing.T) {
 func TestRegistrationReportsNativeError(t *testing.T) {
 	useTestLibrary()
 	target, _ := CustomTarget("expected", 8)
-	m, err := NewManager(target, 0)
+	m, err := NewManager(CaptureOptions{Target: target})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -184,7 +184,7 @@ func TestClosedRegistrationDoesNotRetainCallback(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	m, err := NewManager(target, 0)
+	m, err := NewManager(CaptureOptions{Target: target})
 	if err != nil {
 		t.Fatal(err)
 	}

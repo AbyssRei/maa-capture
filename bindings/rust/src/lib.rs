@@ -1,4 +1,4 @@
-//! ABI 3 explicit targets and owned frames. Windows x64 runtime support.
+//! ABI 4 explicit targets and owned frames. Windows x64 runtime support.
 pub mod types;
 pub use types::*;
 use std::ffi::{c_char,c_void,CString};
@@ -24,7 +24,7 @@ unsafe extern "C" {
     fn MaaWSManagerInactive(h:*mut c_void);
     fn MaaWSManagerRegisterCustomUnit(h:*mut c_void,key:*const c_char,scope:u32,valid:u32,cb:*const Callbacks,ctx:*mut c_void)->u8;
 }
-// Resolve additive symbols only when advertised by the ABI 3 library.
+// Resolve optional symbols only when advertised by the ABI 4 library.
 #[cfg(windows)]
 fn extension(name:&[u8])->*const c_void {
     #[link(name="kernel32")]
@@ -35,14 +35,23 @@ fn extension(name:&[u8])->*const c_void {
 #[cfg(not(windows))]
 fn extension(_name:&[u8])->*const c_void {ptr::null()}
 type SampleQuery=unsafe extern "C" fn(*mut c_void,*mut MaaWSFrameSampleInfo)->u8;
-type PolicyCreate=unsafe extern "C" fn(*const MaaWSCaptureOptions,*const MaaWSCapturePolicy,*mut MaaWSError)->*mut c_void;
-type AdvancedCreate=unsafe extern "C" fn(*const MaaWSCaptureOptions,*const MaaWSAdvancedCapturePolicy,*mut MaaWSError)->*mut c_void;
 type CancelGet=unsafe extern "C" fn(*mut c_void)->*mut c_void;
 type CancelRequest=unsafe extern "C" fn(*mut c_void)->u8;
 type CancelFree=unsafe extern "C" fn(*mut c_void);
 #[derive(Default,Clone,Copy)]
-pub struct CapturePolicy {pub flags:u64,pub max_sample_age_ns:u64,pub connect_timeout_ns:u64,pub capture_timeout_ns:u64,pub first_frame_timeout_ns:u64}
-impl CapturePolicy {pub const FRAMEPOOL_CACHE:u64=1;pub const DXGI_CACHE:u64=2;pub const STRICT_BACKGROUND:u64=4;pub const FRESH_ONLY:u64=8;pub const DIAGNOSTICS:u64=16;}
+pub struct CapturePolicy {pub flags:u64,pub max_sample_age_ns:u64,pub max_native_sample_age_ns:u64,pub connect_timeout_ns:u64,pub capture_timeout_ns:u64,pub first_frame_timeout_ns:u64}
+impl CapturePolicy {pub const FRAMEPOOL_CACHE:u64=1;pub const DXGI_CACHE:u64=2;pub const STRICT_BACKGROUND:u64=4;pub const FRESH_ONLY:u64=8;pub const DIAGNOSTICS:u64=16;pub const PIPEWIRE_CACHE:u64=32;}
+pub const FEATURE_PIPEWIRE_CACHE:u64=4096;
+pub const FEATURE_PROTECTED_CONTENT_STATUS:u64=8192;
+pub const FEATURE_NATIVE_SAMPLE_AGE:u64=16384;
+/// Unknown status codes must be interpreted as unknown.
+pub fn protected_content_status(value:u32)->u32 {match value {1|2=>value,_=>0}}
+fn validate_policy(policy:CapturePolicy,features:u64)->Result<(),String>{
+    if policy.flags&CapturePolicy::FRAMEPOOL_CACHE!=0 && features&16==0{return Err("Native library does not support FramePool caching".into());}
+    if policy.flags&CapturePolicy::PIPEWIRE_CACHE!=0 && features&FEATURE_PIPEWIRE_CACHE==0{return Err("Native library does not support PipeWire caching".into());}
+    if policy.max_native_sample_age_ns!=0 && features&FEATURE_NATIVE_SAMPLE_AGE==0{return Err("Native library does not support native sample age".into());}
+    Ok(())
+}
 struct CancelInner {handle:*mut c_void,request:CancelRequest,free:CancelFree}
 // The independently owned native handle contains only an immutable shared_ptr
 // to an atomic signal. It never invokes the Manager or its provider callbacks.
@@ -53,7 +62,7 @@ impl Drop for CancelInner {fn drop(&mut self){unsafe{(self.free)(self.handle)}}}
 pub struct Cancellation(Arc<CancelInner>);
 impl Cancellation {pub fn request(&self)->bool{unsafe{(self.0.request)(self.0.handle)!=0}}}
 pub fn method_behavior(method:u64)->Result<MaaWSMethodBehavior,String>{
-    if unsafe{MaaWSGetAbiVersion()}!=3||unsafe{MaaWSGetApiFeatures()}&64==0{return Err("Native library does not support method behavior queries".into());}
+    if unsafe{MaaWSGetAbiVersion()}!=4||unsafe{MaaWSGetApiFeatures()}&64==0{return Err("Native library does not support method behavior queries".into());}
     let address=extension(b"MaaWSGetMethodBehavior\0");if address.is_null(){return Err("Native behavior symbol missing".into());}
     type Query=unsafe extern "C" fn(u64,*mut MaaWSMethodBehavior,*mut MaaWSError)->u8;
     let query=unsafe{std::mem::transmute::<*const c_void,Query>(address)};
@@ -98,42 +107,34 @@ unsafe extern "C" fn capture(ctx:*mut c_void,out:*mut MaaWSFrameInput,_error:*mu
 }
 unsafe extern "C" fn release(ctx:*mut c_void){unsafe{(*(ctx as *mut Provider)).frame=None;}}
 unsafe extern "C" fn inactive(ctx:*mut c_void){if let Err(payload)=catch_unwind(AssertUnwindSafe(||unsafe{((*(ctx as *mut Provider)).inactive)()})){unsafe{(&*(ctx as *mut Provider)).errors.borrow_mut().push(CallbackFailure{phase:"inactive",payload})};}}
+pub struct CaptureOptions {
+    pub target: Target,
+    pub methods: u64,
+    pub policy: CapturePolicy,
+}
+impl CaptureOptions {
+    pub fn new(target: Target) -> Self {
+        Self { target, methods: 0, policy: CapturePolicy::default() }
+    }
+}
+
 pub struct Manager {handle:*mut c_void,scope:u32,providers:Vec<Box<Provider>>,sample_query:Option<SampleQuery>,features:u64,callback_errors:CallbackErrors}
 impl Manager {
-    pub fn new(target:Target,methods:u64)->Result<Self,String>{
-        Self::new_with_policy(target,methods,false)
-    }
-    pub fn new_with_policy(target:Target,methods:u64,framepool_cache:bool)->Result<Self,String>{
-        Self::new_internal(target,methods,framepool_cache,None)
-    }
-    pub fn new_advanced(target:Target,methods:u64,policy:CapturePolicy)->Result<Self,String>{Self::new_internal(target,methods,false,Some(policy))}
-    fn new_internal(target:Target,methods:u64,framepool_cache:bool,policy:Option<CapturePolicy>)->Result<Self,String>{
+    pub fn new(options: CaptureOptions) -> Result<Self, String> {
+        let CaptureOptions { target, methods, policy } = options;
         if !cfg!(all(target_os="windows",target_arch="x86_64")){return Err("Rust binding runtime supports Windows x64".into());}
-        if unsafe{MaaWSGetAbiVersion()}!=3{return Err("maa-capture binding requires ABI 3".into());}
+        if unsafe{MaaWSGetAbiVersion()}!=4{return Err("maa-capture binding requires ABI 4".into());}
         let scope=target.0.scope;
-        let options=MaaWSCaptureOptions{struct_size:size_of::<MaaWSCaptureOptions>() as u32,reserved:0,target:target.0,methods};
+        let options=MaaWSCaptureOptions{struct_size:size_of::<MaaWSCaptureOptions>() as u32,reserved:0,target:target.0,methods,policy:MaaWSCapturePolicy{flags:policy.flags,max_sample_age_ns:policy.max_sample_age_ns,max_native_sample_age_ns:policy.max_native_sample_age_ns,connect_timeout_ns:policy.connect_timeout_ns,capture_timeout_ns:policy.capture_timeout_ns,first_frame_timeout_ns:policy.first_frame_timeout_ns}};
         let mut e:MaaWSError=zero();e.struct_size=size_of::<MaaWSError>() as u32;
         let features=unsafe{MaaWSGetApiFeatures()};
+        validate_policy(policy,features)?;
         let sample_query=if features&8!=0 {
             let address=extension(b"MaaWSFrameGetSampleInfo\0");
             if address.is_null(){return Err("Native sample metadata symbol missing".into());}
             Some(unsafe{std::mem::transmute::<*const c_void,SampleQuery>(address)})
         }else{None};
-        let h=if let Some(policy)=policy {
-            if features&32==0{return Err("Native library does not support advanced capture policies".into());}
-            let address=extension(b"MaaWSManagerCreateAdvanced\0");if address.is_null(){return Err("Native advanced policy symbol missing".into());}
-            let create=unsafe{std::mem::transmute::<*const c_void,AdvancedCreate>(address)};
-            let native=MaaWSAdvancedCapturePolicy{struct_size:size_of::<MaaWSAdvancedCapturePolicy>() as u32,reserved:0,flags:policy.flags|if framepool_cache{1}else{0},
-                max_sample_age_ns:policy.max_sample_age_ns,connect_timeout_ns:policy.connect_timeout_ns,capture_timeout_ns:policy.capture_timeout_ns,first_frame_timeout_ns:policy.first_frame_timeout_ns};
-            unsafe{create(&options,&native,&mut e)}
-        }else if framepool_cache {
-            if features&16==0{return Err("Native library does not support FramePool caching".into());}
-            let address=extension(b"MaaWSManagerCreateWithPolicy\0");
-            if address.is_null(){return Err("Native policy symbol missing".into());}
-            let create=unsafe{std::mem::transmute::<*const c_void,PolicyCreate>(address)};
-            let policy=MaaWSCapturePolicy{struct_size:size_of::<MaaWSCapturePolicy>() as u32,reserved:0,flags:1};
-            unsafe{create(&options,&policy,&mut e)}
-        }else{unsafe{MaaWSManagerCreate(&options,&mut e)}};
+        let h=unsafe{MaaWSManagerCreate(&options,&mut e)};
         if h.is_null(){return Err(String::from_utf8_lossy(&e.message).trim_end_matches('\0').into());}
         Ok(Self{handle:h,scope,providers:Vec::new(),sample_query,features,callback_errors:Rc::new(RefCell::new(Vec::new()))})
     }
@@ -167,6 +168,7 @@ impl Manager {
         let data=unsafe{std::slice::from_raw_parts(i.data as *const u8,length)}.to_vec();
         let mut sample:MaaWSFrameSampleInfo=zero();sample.struct_size=size_of::<MaaWSFrameSampleInfo>() as u32;
         if let Some(query)=self.sample_query {if unsafe{query(guard.0,&mut sample)}==0{return None;}}
+        sample.protected_content_status=protected_content_status(sample.protected_content_status);
         Some(CaptureFrame{data,width:i.width,height:i.height,channels:i.channels,step:i.step,source,sample})
     }
     pub fn last_error(&self)->MaaWSError{let mut e:MaaWSError=zero();e.struct_size=size_of::<MaaWSError>() as u32;unsafe{MaaWSManagerGetLastError(self.require(),&mut e)};e}
@@ -174,3 +176,24 @@ impl Manager {
     pub fn close(&mut self){if !self.handle.is_null(){self.callback_errors.borrow_mut().clear();unsafe{MaaWSManagerDestroy(self.handle)};self.handle=ptr::null_mut();self.providers.clear();}}
 }
 impl Drop for Manager{fn drop(&mut self){self.close();}}
+
+#[cfg(test)]
+mod abi4_tests {
+    use super::*;
+    #[test]
+    fn layouts_and_policy_features() {
+        assert_eq!(size_of::<MaaWSCapturePolicy>(),48);
+        assert_eq!(size_of::<MaaWSCaptureOptions>(),880);
+        assert_eq!(std::mem::offset_of!(MaaWSCaptureOptions,policy),832);
+        assert_eq!(size_of::<MaaWSFrameSampleInfo>(),64);
+        assert_eq!(std::mem::offset_of!(MaaWSFrameSampleInfo,protected_content_status),56);
+        assert!(validate_policy(CapturePolicy{connect_timeout_ns:1,..Default::default()},0).is_ok());
+        let age=CapturePolicy{max_native_sample_age_ns:1,..Default::default()};
+        assert!(validate_policy(age,0).is_err());
+        assert!(validate_policy(age,FEATURE_NATIVE_SAMPLE_AGE).is_ok());
+        let cache=CapturePolicy{flags:CapturePolicy::PIPEWIRE_CACHE,..Default::default()};
+        assert!(validate_policy(cache,0).is_err());
+        assert!(validate_policy(cache,FEATURE_PIPEWIRE_CACHE).is_ok());
+        assert_eq!(protected_content_status(3),0);
+    }
+}

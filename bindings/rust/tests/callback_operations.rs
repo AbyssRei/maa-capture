@@ -1,8 +1,8 @@
-use maa_capture::{CaptureFrame,Manager,Target};
+use maa_capture::{CaptureOptions,CaptureFrame,Manager,Target};
 use std::cell::Cell;
 use std::rc::Rc;
 fn frame()->CaptureFrame{CaptureFrame::provider("test",vec![1,2,3,255],1,1,4,4,8).unwrap()}
-fn manager()->Manager{Manager::new(Target::custom("test",8).unwrap(),0).unwrap()}
+fn manager()->Manager{Manager::new(CaptureOptions::new(Target::custom("test",8).unwrap())).unwrap()}
 fn check(m:&Manager,phase:&str,value:u32){let errors=m.last_callback_errors();assert_eq!(errors.len(),1);assert_eq!(errors[0].phase,phase);assert_eq!(errors[0].payload.downcast_ref::<u32>(),Some(&value));}
 #[test]
 fn capture_report_resets_and_inactive_reports(){

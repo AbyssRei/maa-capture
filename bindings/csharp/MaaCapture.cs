@@ -34,8 +34,14 @@ public sealed class CaptureTarget {
 public sealed record CaptureFrame(byte[] Data,uint Width,uint Height,uint Channels,ulong Step,MaaWSFrameInfo Source) {
     public MaaWSFrameSampleInfo Sample {get;init;}
 }
-[Flags] public enum CapturePolicyFlags:ulong {FramePoolCache=1,DxgiCache=2,StrictBackground=4,FreshOnly=8,Diagnostics=16}
-public sealed record CapturePolicy(CapturePolicyFlags Flags=0,ulong MaxSampleAgeNs=0,ulong ConnectTimeoutNs=0,ulong CaptureTimeoutNs=0,ulong FirstFrameTimeoutNs=0);
+[Flags] public enum ApiFeatures:ulong { PipeWireCache=4096, ProtectedContentStatus=8192, NativeSampleAge=16384 }
+[Flags] public enum CapturePolicyFlags:ulong {FramePoolCache=1,DxgiCache=2,StrictBackground=4,FreshOnly=8,Diagnostics=16,PipeWireCache=32}
+public enum ProtectedContentStatus:uint { Unknown=0, NotReportedMasked=1, Masked=2 }
+public static class SampleMetadata {
+    public static ProtectedContentStatus ProtectionStatus(this MaaWSFrameSampleInfo sample) => sample.protected_content_status switch {1 => ProtectedContentStatus.NotReportedMasked,2 => ProtectedContentStatus.Masked,_ => ProtectedContentStatus.Unknown};
+}
+public sealed record CaptureOptions(CaptureTarget Target, ulong Methods=0, CapturePolicy? Policy=null);
+public sealed record CapturePolicy(CapturePolicyFlags Flags=0,ulong MaxSampleAgeNs=0,ulong ConnectTimeoutNs=0,ulong CaptureTimeoutNs=0,ulong FirstFrameTimeoutNs=0,ulong MaxNativeSampleAgeNs=0);
 public sealed class Cancellation:IDisposable {
     private IntPtr handle;private readonly object gate=new();
     internal Cancellation(IntPtr value){handle=value;if(value==IntPtr.Zero)throw new InvalidOperationException("Cancellation handle creation failed");}
@@ -54,12 +60,10 @@ internal static class Native {
     }
     [DllImport(Lib,CallingConvention=CallingConvention.Cdecl)] internal static extern uint MaaWSGetAbiVersion();
     [DllImport(Lib,CallingConvention=CallingConvention.Cdecl)] internal static extern ulong MaaWSGetApiFeatures();
-    [DllImport(Lib,CallingConvention=CallingConvention.Cdecl)] internal static extern IntPtr MaaWSManagerCreateAdvanced(ref MaaWSCaptureOptions o,ref MaaWSAdvancedCapturePolicy p,ref MaaWSError e);
     [DllImport(Lib,CallingConvention=CallingConvention.Cdecl)] internal static extern byte MaaWSGetMethodBehavior(ulong method,ref MaaWSMethodBehavior behavior,ref MaaWSError e);
     [DllImport(Lib,CallingConvention=CallingConvention.Cdecl)] internal static extern IntPtr MaaWSManagerGetCancellationHandle(IntPtr h);
     [DllImport(Lib,CallingConvention=CallingConvention.Cdecl)] internal static extern byte MaaWSCancelRequest(IntPtr h);
     [DllImport(Lib,CallingConvention=CallingConvention.Cdecl)] internal static extern void MaaWSCancelHandleDestroy(IntPtr h);
-    [DllImport(Lib,CallingConvention=CallingConvention.Cdecl)] internal static extern IntPtr MaaWSManagerCreateWithPolicy(ref MaaWSCaptureOptions o,ref MaaWSCapturePolicy p,ref MaaWSError e);
     [DllImport(Lib,CallingConvention=CallingConvention.Cdecl)] internal static extern byte MaaWSFrameGetSampleInfo(IntPtr f,ref MaaWSFrameSampleInfo i);
     [DllImport(Lib,CallingConvention=CallingConvention.Cdecl)] internal static extern IntPtr MaaWSManagerCreate(ref MaaWSCaptureOptions o,ref MaaWSError e);
     [DllImport(Lib,CallingConvention=CallingConvention.Cdecl)] internal static extern void MaaWSManagerDestroy(IntPtr h);
@@ -86,32 +90,33 @@ public sealed class Manager:IDisposable {
     private void ResetCallbackErrors(){lock(callbackErrorGate)callbackErrors.Clear();}
     private void RecordCallbackError(string phase,Exception error){lock(callbackErrorGate)callbackErrors.Add(new CallbackFailure(phase,error));}
     public IReadOnlyList<CallbackFailure> LastCallbackErrors(){lock(callbackErrorGate)return Array.AsReadOnly(callbackErrors.ToArray());}
-    public Manager(CaptureTarget target,ulong methods=0,bool framepoolCache=false,CapturePolicy? policy=null) {
+    public Manager(CaptureOptions config) {
+        ArgumentNullException.ThrowIfNull(config);
+        ArgumentNullException.ThrowIfNull(config.Target);
         if (!OperatingSystem.IsWindows() || RuntimeInformation.ProcessArchitecture!=Architecture.X64) throw new PlatformNotSupportedException("C# binding supports Windows x64");
-        try { if(Native.MaaWSGetAbiVersion()!=3)throw new InvalidOperationException("maa-capture binding requires ABI 3"); }
-        catch(EntryPointNotFoundException e) {throw new InvalidOperationException("Native library lacks ABI 3 query",e);}
+        try { if(Native.MaaWSGetAbiVersion()!=4)throw new InvalidOperationException("maa-capture binding requires ABI 4"); }
+        catch(EntryPointNotFoundException e) {throw new InvalidOperationException("Native library lacks ABI version query",e);}
         Native.VerifySymbols();
         features=Native.MaaWSGetApiFeatures();
-        this.target=target;
-        var options=Abi.New<MaaWSCaptureOptions>(); options.target=target.Value;options.methods=methods;
+        target=config.Target;
+        var options=Abi.New<MaaWSCaptureOptions>(); options.target=target.Value;options.methods=config.Methods;
         var error=Abi.New<MaaWSError>();
-        if(policy!=null) {
-            if((features&32)==0)throw new NotSupportedException("Native library does not support advanced capture policies");
-            var native=Abi.New<MaaWSAdvancedCapturePolicy>();native.flags=(ulong)policy.Flags|(framepoolCache?1UL:0UL);
-            native.max_sample_age_ns=policy.MaxSampleAgeNs;native.connect_timeout_ns=policy.ConnectTimeoutNs;native.capture_timeout_ns=policy.CaptureTimeoutNs;native.first_frame_timeout_ns=policy.FirstFrameTimeoutNs;
-            handle=Native.MaaWSManagerCreateAdvanced(ref options,ref native,ref error);
-        } else if(framepoolCache) {
-            if((features&16)==0)throw new NotSupportedException("Native library does not support FramePool caching");
-            var legacyPolicy=Abi.New<MaaWSCapturePolicy>();legacyPolicy.flags=1;
-            handle=Native.MaaWSManagerCreateWithPolicy(ref options,ref legacyPolicy,ref error);
-        } else handle=Native.MaaWSManagerCreate(ref options,ref error);
+        var policy=config.Policy ?? new CapturePolicy();
+        options.policy.flags=(ulong)policy.Flags;
+        if((options.policy.flags & ~63UL)!=0)throw new ArgumentOutOfRangeException(nameof(policy),"Unknown policy flags");
+        if((options.policy.flags & 1)!=0 && (features & 16)==0)throw new NotSupportedException("Native library does not support FramePool caching");
+        if((options.policy.flags & 32)!=0 && (features & 4096)==0)throw new NotSupportedException("Native library does not support PipeWire caching");
+        if(policy.MaxNativeSampleAgeNs!=0 && (features & 16384)==0)throw new NotSupportedException("Native library does not support native sample age limits");
+        options.policy.max_sample_age_ns=policy.MaxSampleAgeNs;options.policy.max_native_sample_age_ns=policy.MaxNativeSampleAgeNs;
+        options.policy.connect_timeout_ns=policy.ConnectTimeoutNs;options.policy.capture_timeout_ns=policy.CaptureTimeoutNs;options.policy.first_frame_timeout_ns=policy.FirstFrameTimeoutNs;
+        handle=Native.MaaWSManagerCreate(ref options,ref error);
         if(handle==IntPtr.Zero)throw new InvalidOperationException(Abi.Text(error.message));
     }
     private IntPtr Handle => handle!=IntPtr.Zero?handle:throw new ObjectDisposedException(nameof(Manager));
     public bool Connect(){ResetCallbackErrors();bool result=Native.MaaWSManagerConnect(Handle)!=0;GC.KeepAlive(this);return result;}
     public Cancellation CancellationHandle(){if((features&128)==0)throw new NotSupportedException("Native library does not support cancellation");return new(Native.MaaWSManagerGetCancellationHandle(Handle));}
     public static MaaWSMethodBehavior MethodBehavior(ulong method){
-        if(Native.MaaWSGetAbiVersion()!=3||(Native.MaaWSGetApiFeatures()&64)==0)throw new NotSupportedException("Native library does not support method behavior queries");
+        if(Native.MaaWSGetAbiVersion()!=4||(Native.MaaWSGetApiFeatures()&64)==0)throw new NotSupportedException("Native library does not support method behavior queries");
         var behavior=Abi.New<MaaWSMethodBehavior>();var error=Abi.New<MaaWSError>();
         if(Native.MaaWSGetMethodBehavior(method,ref behavior,ref error)==0)throw new InvalidOperationException(Abi.Text(error.message));return behavior;
     }

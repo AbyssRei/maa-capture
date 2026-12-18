@@ -5,7 +5,7 @@ build-backend = "uv_build"
 [project]
 name = "maa-capture"
 version = "3.0.0"
-description = "Cross-platform screen/window capture binding: Win32 (GDI/DXGI/FramePool/PrintWindow), Linux (PipeWire/Wlr), macOS (ScreenCaptureKit)"
+description = "Cross-platform screen/window capture binding: Win32 (GDI/DXGI/FramePool/PrintWindow), Linux (Wlr), macOS (ScreenCaptureKit)"
 readme = "README.md"
 license = "LGPL-3.0-or-later"
 license-files = ["LICENSE"]

@@ -1,21 +1,21 @@
 # maa-capture
 
-跨平台原生截图 SDK，提供 C/C++ 和六语言绑定。软件版本暂为 **3.0.0**；未发布的 R06 契约升级到 **C ABI 3 / SOVERSION 3**，版本号将在发布流程中另行提升。
-帧采样结构追加原生时间字段，ABI 2 绑定必须通过 ABI 查询拒绝 ABI 3 库，并与 SDK 成套升级；详见[迁移指南](docs/API_MIGRATION.md)。
+跨平台原生截图 SDK，提供 C/C++ 和六语言绑定。软件版本暂为 **3.0.0**；未发布的开发版本使用 **C ABI 4 / SOVERSION 4**，软件版本将在发布流程中另行提升。
+创建入口统一为 `MaaWSManagerCreate`，策略按值嵌入配置。旧版 SDK、绑定和原生库不能混用；详见[迁移指南](docs/API_MIGRATION.md)。
 
 - Windows：严格按显示器设备 key 捕获；支持窗口 GDI、FramePool、DXGI 裁剪、PrintWindow、ScreenDC。
 - macOS 14+：ScreenCaptureKit 显示器/窗口捕获，按过滤器的 point/pixel 比例请求原生网格。
-- Linux：延续外部授权的 PipeWire 来源和 Wlr 会话输出；稳定显示器身份查询返回不支持。
+- Linux：支持已编入的 Wlr 会话输出；PipeWire 在 ABI 4 会话和缓存迁移完成前暂不可用；稳定显示器身份查询返回不支持。
 - C++、Python 提供完整快照、能力、错误及帧接口；其余绑定当前声明 Windows x64 的基本目标、回调、取帧和关闭接口。
 
 ```python
-from maa_capture import Manager, MonitorTarget, monitors
+from maa_capture import CaptureOptions, Manager, MonitorTarget, monitors
 
 snapshot = monitors()  # 枚举失败抛 CaptureException
 primary = next((item for item in snapshot.items if item.primary), None)
 if primary is None:
     raise RuntimeError("没有主显示器")
-with Manager(target=MonitorTarget(primary.monitor_key)) as capture:
+with Manager(CaptureOptions(target=MonitorTarget(primary.monitor_key))) as capture:
     if not capture.connect():
         raise RuntimeError(capture.last_error())
     frame = capture.screencap()
@@ -31,7 +31,7 @@ with Manager(target=MonitorTarget(primary.monitor_key)) as capture:
 
 [构建](docs/BUILDING.md) · [集成契约](docs/INTEGRATION.md) ·
 [API 迁移](docs/API_MIGRATION.md) · [平台几何](docs/SCREEN_CAPTURE.md) ·
-[本轮验证](docs/REPAIR_VALIDATION.md) · [原 ABI 2 验证](docs/CAPTURE_SOURCE_VALIDATION.md) · [发布](docs/RELEASING.md)
+[历史修复验证](docs/REPAIR_VALIDATION.md) · [历次验证](docs/CAPTURE_SOURCE_VALIDATION.md) · [发布](docs/RELEASING.md)
 
 后续改进与代码依据见[改进建议](docs/OPTIMIZATION_RECOMMENDATIONS.md)，重写的分类、职责与验收安排见[重写建议](docs/REWRITE_PLAN.md)，最新上游快照及差异见[上游基线更新](docs/UPSTREAM_ALIGNMENT.md)。
 

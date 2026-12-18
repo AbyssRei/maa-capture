@@ -1,6 +1,15 @@
 # API 迁移
 
-## Unreleased：C ABI 2 → 3（R06）
+## Unreleased：C ABI 3 → 4
+
+这是破坏性切换，不提供兼容入口。原生库、SDK、六语言绑定成套替换并重新编译。先查询 `MaaWSGetAbiVersion()`，仅接受 4；不能用软件版本 3.0.0 判断布局。SOVERSION 为 4，软件 MAJOR 另行提升。
+
+- 创建统一为 `MaaWSManagerCreate(&options, &error)`，删除 `MaaWSManagerCreateWithPolicy` 和 `MaaWSManagerCreateAdvanced`，公开 `MaaWS` 导出从 27 个变为 25 个。配置清零，设置配置、目标及错误结构的 `struct_size`；`options.policy` 是按值嵌入的 48 字节策略，没有自己的尺寸头。`MaaWSAdvancedCapturePolicy` 与 `MAA_WS_FEATURE_ADVANCED_POLICY` 退役。C++ 使用 `options.policy.flags` 等同名字段。
+- 六语言统一使用[单份 CaptureOptions](../bindings/README.md)。把顶层 FramePool 缓存参数移入策略；Rust 不再提供 `new_with_policy`，将策略写入 `CaptureOptions.policy` 后调用 `Manager::new`。
+- x64 配置从 832 增至 880 字节，采样结构从 56 增至 64 字节。旧尺寸必须拒绝。`protected_content_status` 为独立三态，`reserved` 和 `reserved2` 必须为零。`max_native_sample_age_ns` 与 `max_sample_age_ns` 分开，不得回退到库侧时间。
+- 当前仅切换接口。PipeWire 暂不编入；请求 PipeWire 缓存或非零原生年龄限制会失败。遮罩报告未启用，返回 UNKNOWN，不代表没有遮罩。不要把结构中有字段当作可用能力。详见[集成契约](INTEGRATION.md)。
+
+## 历史开发基线：C ABI 2 → 3（R06）
 
 `MaaWSFrameSampleInfo` 尾部追加 `native_sampled_at_ns`（u64）、`native_clock`（u32：0 未知、1 Windows QPC）和 `reserved`（u32，必须为零），结构大小因此改变。C ABI 和 SOVERSION 升至 3，函数名不变；`struct_size` 不能消除跨代布局不兼容。旧绑定必须调用 `MaaWSGetAbiVersion` 并在 ABI 不匹配时拒绝加载，不能只凭相同的函数名继续调用；更新绑定、头文件和库并成套重编译。软件版本暂为 3.0.0，将按发布策略另行提升，本变更尚未发布。
 

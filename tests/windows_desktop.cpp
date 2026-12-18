@@ -346,7 +346,7 @@ static bool enhancement_contracts(HWND h,const MaaWSMonitorInfo& monitor) {
     }
     {
         ShowWindow(h,SW_SHOWMINNOACTIVE);
-        CaptureOptions options{target,Method_PrintWindow,MAA_WS_POLICY_STRICT_BACKGROUND};options.capture_timeout_ns=10000000;
+        CaptureOptions options{target,Method_PrintWindow,MAA_WS_POLICY_STRICT_BACKGROUND};options.policy.capture_timeout_ns=10000000;
         // Controlled non-cooperative work while a real PrintWindow wrapper
         // holds the mutation lease. Actual OS PrintWindow may bypass WM_PRINT
         // through the compositor, so WM_PRINT sleeps cannot reliably block it.
@@ -440,8 +440,8 @@ static bool soak_contracts(HWND h,double seconds) {
     const bool framepool=(available_builtin_methods()&Method_FramePool)!=0;
     CaptureOptions options{target,framepool?Method_FramePool:Method_PrintWindow,
         (framepool?MAA_WS_POLICY_FRAMEPOOL_CACHE:0)|MAA_WS_POLICY_STRICT_BACKGROUND|MAA_WS_POLICY_DIAGNOSTICS};
-    options.max_sample_age_ns=5000000000;options.connect_timeout_ns=5000000000;
-    options.capture_timeout_ns=500000000;options.first_frame_timeout_ns=5000000000;
+    options.policy.max_sample_age_ns=5000000000;options.policy.connect_timeout_ns=5000000000;
+    options.policy.capture_timeout_ns=500000000;options.policy.first_frame_timeout_ns=5000000000;
     ScreencapMgr manager(options);
     if(!manager.connect())return false;
     DWORD warm_handles=0,last_handles=0,warm_gdi=0,last_gdi=0;uint64_t count=0;
@@ -453,11 +453,11 @@ static bool soak_contracts(HWND h,double seconds) {
         pump();
     }
     manager.inactive();
-    std::printf("soak %.1fs flags=%llu max_age_ns=%llu capture_budget_ns=%llu frames=%llu handles=%lu->%lu gdi=%lu->%lu\n",seconds,options.policy_flags,options.max_sample_age_ns,options.capture_timeout_ns,count,warm_handles,last_handles,warm_gdi,last_gdi);
+    std::printf("soak %.1fs flags=%llu max_age_ns=%llu capture_budget_ns=%llu frames=%llu handles=%lu->%lu gdi=%lu->%lu\n",seconds,options.policy.flags,options.policy.max_sample_age_ns,options.policy.capture_timeout_ns,count,warm_handles,last_handles,warm_gdi,last_gdi);
     return count>0&&(!warm_handles||(last_handles<=warm_handles+16&&last_gdi<=warm_gdi+4));
 }
 int main(int argc,char** argv) {
-    if (MaaWSGetAbiVersion()!=2) return 1;
+    if (MaaWSGetAbiVersion()!=MAA_WS_ABI_VERSION) return 1;
     auto old=SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     struct Dpi {DPI_AWARENESS_CONTEXT old;~Dpi(){if(old)SetThreadDpiAwarenessContext(old);}} dpi{old};
     MaaWSError error {};auto snapshot=MonitorSnapshot::create(error);if(!snapshot||snapshot->items.empty()){std::fprintf(stderr,"No desktop snapshot: %s\n",error.message);return 2;}

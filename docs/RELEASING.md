@@ -1,12 +1,12 @@
 # 发布
 
-未发布的 R06 是破坏性变更：目标 C ABI 3，SOVERSION 3，函数名不变，旧绑定须通过 ABI 查询拒绝不匹配的库。软件版本暂保持 3.0.0；按下述流程另行提交版本提升，本次不发布。
+未发布的 ABI 4 是破坏性变更：C ABI 4，SOVERSION 4，25 个 MaaWS 导出，旧绑定须通过 ABI 查询拒绝不匹配的库。软件版本暂保持 3.0.0；按下述流程另行提交版本提升，本次不发布。
 
 正式发布前确认版本未占用，
 同步 CMake、Python 元数据/__version__、Node、Rust/Cargo.lock、C# 工程和 CHANGELOG。
 本仓库只接受三段稳定版本；不覆盖已发布资产。
 
-公共 C ABI 与 SDK/绑定的 SemVer 分别判断。破坏性变更须按软件版本策略提升 MAJOR；不能仅以函数名不变判断二进制兼容性。SONAME/install-name 跟随 C ABI 代际 3。
+公共 C ABI 与 SDK/绑定的 SemVer 分别判断。破坏性变更须按软件版本策略提升 MAJOR；不能仅以函数名不变判断二进制兼容性。SONAME/install-name 跟随 C ABI 代际 4。
 
 先让实现提交的分支 CI 完成，再单独创建版本提升提交并推送；验证该提交后，另行推送附注标签 v<version>。
 版本提交与标签不得合并在同一次 push 中。
@@ -37,6 +37,6 @@ verify-source-archive.py 在独立目录仅从源码资产构建并验证安装�
 verify-sdk.py 仅使用解压后的 SDK 头文件、库和示例。除清单和哈希外，它还检查 Linux ELF 的 SONAME（`objdump`）和 macOS Mach-O 的 install name（`otool`），并确认 ABI 代际的加载文件指向正确的二进制内容。
 scripts/check-release-assets.py 是分支和 Release 共用的完整性入口。
 
-SONAME/install-name 代际为 3，SDK 打包保留版本文件和符号链接。
+SONAME/install-name 代际为 4，SDK 打包保留版本文件和符号链接。
 验证 ABI 查询及旧绑定拒绝不匹配的库；C/C++ SDK 消费者必须成套替换并重编译。
 迁移详情见 [API_MIGRATION.md](API_MIGRATION.md)。

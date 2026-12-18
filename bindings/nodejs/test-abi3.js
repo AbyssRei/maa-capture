@@ -1,0 +1,10 @@
+'use strict';
+const assert=require('node:assert/strict');
+const koffi=require('koffi');
+const library=process.env.MAA_WS_ABI3_LIB;
+if(!library)throw new Error('Set MAA_WS_ABI3_LIB to an actual ABI 3 library');
+assert.equal(koffi.load(library).func('uint32 MaaWSGetAbiVersion(void)')(),3);
+process.env.MAA_WS_LIB=library;
+const {Manager,customTarget}=require('./index');
+assert.throws(()=>new Manager({target:customTarget('test')}),/Expected ABI 4, got 3/);
+console.log('ABI 3 library rejected');

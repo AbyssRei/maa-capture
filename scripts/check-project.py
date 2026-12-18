@@ -51,6 +51,6 @@ log = subprocess.check_output(["git", "log", "--format=%s", "HEAD"], cwd=ROOT).d
 conventional = re.compile(r"(?:feat|fix|build|chore|ci|docs|style|refactor|perf|test|revert)(?:\([\w.-]+\))?!?: .+")
 assert all(conventional.fullmatch(subject) for subject in log), "Invalid Conventional Commit subject"
 print(f"maa-capture {version}: package versions, names and {len(log)} commit subjects OK")
-assert "#define MAA_WS_ABI_VERSION 3u" in (ROOT / "include/maa-capture/CaptureTypes.h").read_text()
+assert "#define MAA_WS_ABI_VERSION 4u" in (ROOT / "include/maa-capture/CaptureTypes.h").read_text()
 assert "SOVERSION ${MWS_ABI_VERSION}" in cmake
 subprocess.run(["python", str(ROOT / "scripts/generate-ffi.py"), "--check"], check=True)

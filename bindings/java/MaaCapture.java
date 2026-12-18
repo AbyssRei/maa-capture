@@ -8,12 +8,10 @@ public final class MaaCapture extends NativeTypes {
     public interface Api extends Library {
         int MaaWSGetAbiVersion();
         long MaaWSGetApiFeatures();
-        Pointer MaaWSManagerCreateAdvanced(MaaWSCaptureOptions o,MaaWSAdvancedCapturePolicy p,MaaWSError e);
         byte MaaWSGetMethodBehavior(long method,MaaWSMethodBehavior behavior,MaaWSError e);
         Pointer MaaWSManagerGetCancellationHandle(Pointer manager);
         byte MaaWSCancelRequest(Pointer cancellation);
         void MaaWSCancelHandleDestroy(Pointer cancellation);
-        Pointer MaaWSManagerCreateWithPolicy(MaaWSCaptureOptions o,MaaWSCapturePolicy p,MaaWSError e);
         byte MaaWSFrameGetSampleInfo(Pointer f,MaaWSFrameSampleInfo i);
         Pointer MaaWSManagerCreate(MaaWSCaptureOptions o,MaaWSError e);
         void MaaWSManagerDestroy(Pointer h);
@@ -26,6 +24,17 @@ public final class MaaCapture extends NativeTypes {
         void MaaWSManagerInactive(Pointer h);
         byte MaaWSManagerRegisterCustomUnit(Pointer h,String key,int scope,int valid,Callbacks cb,Pointer ctx);
     }
+    public static ProtectedContentStatus protectedContentStatus(MaaWSFrameSampleInfo sample) {
+        return switch(sample.protected_content_status) {
+            case 1 -> ProtectedContentStatus.NOT_REPORTED_MASKED;
+            case 2 -> ProtectedContentStatus.MASKED;
+            default -> ProtectedContentStatus.UNKNOWN;
+        };
+    }
+    public enum ProtectedContentStatus { UNKNOWN, NOT_REPORTED_MASKED, MASKED }
+    public static final long FEATURE_PIPEWIRE_CACHE=4096, FEATURE_PROTECTED_CONTENT_STATUS=8192, FEATURE_NATIVE_SAMPLE_AGE=16384;
+    public static final long POLICY_FRAMEPOOL_CACHE=1, POLICY_DXGI_CACHE=2, POLICY_STRICT_BACKGROUND=4,
+        POLICY_FRESH_ONLY=8, POLICY_DIAGNOSTICS=16, POLICY_PIPEWIRE_CACHE=32;
     public interface CaptureCallback extends Callback {byte invoke(Pointer ctx,Pointer frame,Pointer error);}
     public interface VoidCallback extends Callback {void invoke(Pointer ctx);}
     @Structure.FieldOrder({"struct_size","reserved","connect","screencap","release_frame","inactive"})
@@ -48,9 +57,9 @@ public final class MaaCapture extends NativeTypes {
     public record CaptureFrame(byte[] data,int width,int height,int channels,long step,MaaWSFrameInfo source,MaaWSFrameSampleInfo sample){
         public CaptureFrame(byte[] data,int width,int height,int channels,long step,MaaWSFrameInfo source){this(data,width,height,channels,step,source,sized(new MaaWSFrameSampleInfo()));}
     }
-    public record CapturePolicy(long flags,long maxSampleAgeNs,long connectTimeoutNs,long captureTimeoutNs,long firstFrameTimeoutNs){
-        public CapturePolicy(long flags){this(flags,0,0,0,0);}
-        public CapturePolicy{if(flags<0||maxSampleAgeNs<0||connectTimeoutNs<0||captureTimeoutNs<0||firstFrameTimeoutNs<0)throw new IllegalArgumentException("Policy values must be nonnegative");}
+    public record CapturePolicy(long flags,long maxSampleAgeNs,long maxNativeSampleAgeNs,long connectTimeoutNs,long captureTimeoutNs,long firstFrameTimeoutNs){
+        public CapturePolicy(long flags){this(flags,0,0,0,0,0);}
+        public CapturePolicy{if(flags<0||(flags&~63L)!=0||maxSampleAgeNs<0||maxNativeSampleAgeNs<0||connectTimeoutNs<0||captureTimeoutNs<0||firstFrameTimeoutNs<0)throw new IllegalArgumentException("Invalid policy flags or negative duration");}
     }
     public static final class Cancellation implements AutoCloseable {
         private final Api api;private Pointer handle;
@@ -60,7 +69,7 @@ public final class MaaCapture extends NativeTypes {
     }
     public static MaaWSMethodBehavior methodBehavior(long method){
         var api=Native.load("maa-capture",Api.class);
-        if(api.MaaWSGetAbiVersion()!=3||(api.MaaWSGetApiFeatures()&64)==0)throw new UnsupportedOperationException("Native library does not support method behavior queries");
+        if(api.MaaWSGetAbiVersion()!=4||(api.MaaWSGetApiFeatures()&64)==0)throw new UnsupportedOperationException("Native library does not support method behavior queries");
         var behavior=sized(new MaaWSMethodBehavior());var error=sized(new MaaWSError());
         if(api.MaaWSGetMethodBehavior(method,behavior,error)==0)throw new IllegalArgumentException(text(error.message));return behavior;
     }
@@ -70,6 +79,15 @@ public final class MaaCapture extends NativeTypes {
         return new CaptureFrame(data.clone(),width,height,channels,step,source);
     }
     public record CallbackFailure(String phase, Throwable error) {}
+    public record CaptureOptions(MaaWSCaptureTarget target, long methods, CapturePolicy policy) {
+        public CaptureOptions {
+            Objects.requireNonNull(target, "target");
+            Objects.requireNonNull(policy, "policy");
+            if (methods < 0) throw new IllegalArgumentException("Methods must be nonnegative");
+        }
+        public CaptureOptions(MaaWSCaptureTarget target) { this(target, 0); }
+        public CaptureOptions(MaaWSCaptureTarget target, long methods) { this(target, methods, new CapturePolicy(0)); }
+    }
     public static final class Manager implements AutoCloseable {
         private final List<CallbackFailure> callbackErrors=Collections.synchronizedList(new ArrayList<>());
         public List<CallbackFailure> lastCallbackErrors(){synchronized(callbackErrors){return List.copyOf(callbackErrors);}}
@@ -78,31 +96,24 @@ public final class MaaCapture extends NativeTypes {
         private final int scope;
         private final long features;
         private final List<Callbacks> callbacks=new ArrayList<>();
-        public Manager(MaaWSCaptureTarget target,long methods) {
-            this(target,methods,false);
-        }
-        public Manager(MaaWSCaptureTarget target,long methods,boolean framepoolCache) {
-            this(target,methods,framepoolCache,null);
-        }
-        public Manager(MaaWSCaptureTarget target,long methods,boolean framepoolCache,CapturePolicy policy) {
+        public Manager(CaptureOptions options) {
+            var policy = options.policy();
             if(!Platform.isWindows()||!Platform.ARCH.equals("x86-64"))throw new UnsupportedOperationException("Java binding supports Windows x64");
             api=Native.load("maa-capture",Api.class,Map.of(Library.OPTION_STRING_ENCODING,"UTF-8"));
-            if(api.MaaWSGetAbiVersion()!=3)throw new IllegalStateException("maa-capture binding requires ABI 3");
+            if(api.MaaWSGetAbiVersion()!=4)throw new IllegalStateException("maa-capture binding requires ABI 4");
             features=api.MaaWSGetApiFeatures();
             var library=NativeLibrary.getInstance("maa-capture");
             for(String symbol:new String[]{"MaaWSManagerCreate","MaaWSManagerDestroy","MaaWSManagerConnect","MaaWSManagerScreencap","MaaWSFrameGetImage","MaaWSFrameGetInfo","MaaWSFrameDestroy","MaaWSManagerRegisterCustomUnit","MaaWSManagerGetLastError","MaaWSManagerInactive"})
                 library.getFunction(symbol);
-            var o=sized(new MaaWSCaptureOptions());o.target=target;o.methods=methods;scope=target.scope;
+            var o=sized(new MaaWSCaptureOptions());o.target=options.target();o.methods=options.methods();scope=o.target.scope;
+            o.policy.flags=policy.flags();
+            o.policy.max_sample_age_ns=policy.maxSampleAgeNs();o.policy.max_native_sample_age_ns=policy.maxNativeSampleAgeNs();
+            o.policy.connect_timeout_ns=policy.connectTimeoutNs();o.policy.capture_timeout_ns=policy.captureTimeoutNs();o.policy.first_frame_timeout_ns=policy.firstFrameTimeoutNs();
+            if((o.policy.flags&POLICY_FRAMEPOOL_CACHE)!=0&&(features&16)==0)throw new UnsupportedOperationException("Native library does not support FramePool caching");
+            if((o.policy.flags&POLICY_PIPEWIRE_CACHE)!=0&&(features&4096)==0)throw new UnsupportedOperationException("Native library does not support PipeWire caching");
+            if(o.policy.max_native_sample_age_ns!=0&&(features&16384)==0)throw new UnsupportedOperationException("Native library does not support native sample age limits");
             var e=sized(new MaaWSError());
-            if(policy!=null){
-                if((features&32)==0)throw new UnsupportedOperationException("Native library does not support advanced capture policies");
-                var nativePolicy=sized(new MaaWSAdvancedCapturePolicy());nativePolicy.flags=policy.flags()|(framepoolCache?1:0);
-                nativePolicy.max_sample_age_ns=policy.maxSampleAgeNs();nativePolicy.connect_timeout_ns=policy.connectTimeoutNs();nativePolicy.capture_timeout_ns=policy.captureTimeoutNs();nativePolicy.first_frame_timeout_ns=policy.firstFrameTimeoutNs();
-                handle=api.MaaWSManagerCreateAdvanced(o,nativePolicy,e);
-            }else if(framepoolCache){
-                if((features&16)==0)throw new UnsupportedOperationException("Native library does not support FramePool caching");
-                var legacyPolicy=sized(new MaaWSCapturePolicy());legacyPolicy.flags=1;handle=api.MaaWSManagerCreateWithPolicy(o,legacyPolicy,e);
-            }else handle=api.MaaWSManagerCreate(o,e);
+            handle=api.MaaWSManagerCreate(o,e);
             if(handle==null)throw new IllegalArgumentException(text(e.message));
         }
         private Pointer require(){if(handle==null)throw new IllegalStateException("Manager is closed");return handle;}

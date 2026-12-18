@@ -18,7 +18,7 @@ def worker(args, connection):
         try:
             if "_pipewire_fd" in args:
                 args["fd"] = args.pop("_pipewire_fd").detach()
-            from maa_capture import (Manager,MonitorTarget,WindowTarget,CustomTarget,PipeWireTarget,WlrTarget,
+            from maa_capture import (CaptureOptions,Manager,MonitorTarget,WindowTarget,CustomTarget,PipeWireTarget,WlrTarget,
                 monitors,runtime_info,lib_path,set_lib_path,CaptureException)
             if args["lib"]:
                 set_lib_path(args["lib"])
@@ -35,7 +35,7 @@ def worker(args, connection):
             }
             target = targets[args["target"]]()
             result["requested"] = {"type":args["target"],**asdict(target)}
-            with Manager(target=target,methods=args["method"]) as manager:
+            with Manager(CaptureOptions(target=target,methods=args["method"])) as manager:
                 start = time.perf_counter()
                 connected = manager.connect()
                 result["connect_ms"] = (time.perf_counter()-start)*1000

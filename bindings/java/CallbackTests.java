@@ -25,7 +25,7 @@ public class CallbackTests {
     private static void callbackErrors() throws Exception {
         var capture = new AssertionError("capture sentinel");
         var inactive = new IllegalStateException("inactive sentinel");
-        try (var m = new MaaCapture.Manager(MaaCapture.customTarget("test",8),0)) {
+        try (var m = new MaaCapture.Manager(new MaaCapture.CaptureOptions(MaaCapture.customTarget("test",8)))) {
             check(m.registerCustomUnit("test", () -> { throw capture; }, () -> { throw inactive; }), "register");
             check(!m.connect(), "failed connect");
             check(m.lastError().code == 13, "native callback error unchanged");
@@ -42,7 +42,7 @@ public class CallbackTests {
             check(errors(m).isEmpty(), "inactive resets reports");
         }
         var closeFailure = new AssertionError("close sentinel");
-        var m = new MaaCapture.Manager(MaaCapture.customTarget("test",8),0);
+        var m = new MaaCapture.Manager(new MaaCapture.CaptureOptions(MaaCapture.customTarget("test",8)));
         check(m.registerCustomUnit("test", CallbackTests::frame, () -> { throw closeFailure; }), "register close");
         check(m.connect(), "connect close");
         m.close();
@@ -54,7 +54,7 @@ public class CallbackTests {
     }
     private static void lifetimes() throws Exception {
         AtomicInteger stopped = new AtomicInteger();
-        var m = new MaaCapture.Manager(MaaCapture.customTarget("test",8),0);
+        var m = new MaaCapture.Manager(new MaaCapture.CaptureOptions(MaaCapture.customTarget("test",8)));
         Supplier<MaaCapture.CaptureFrame> provider = new Supplier<>() {
             public MaaCapture.CaptureFrame get() { return frame(); }
         };
@@ -72,7 +72,28 @@ public class CallbackTests {
         check(stopped.get() == 1, "close inactive once");
         check(result.data()[0] == 10, "copied frame survives close");
     }
+    private static void abi4LayoutAndValidation() {
+        var options=MaaCapture.sized(new MaaCapture.MaaWSCaptureOptions());
+        check(options.size()==880 && options.policy.size()==48, "ABI 4 options and policy sizes on x64");
+        var sample=MaaCapture.sized(new MaaCapture.MaaWSFrameSampleInfo());
+        check(sample.size()==64, "ABI 4 sample size");
+        sample.protected_content_status=2;
+        check(MaaCapture.protectedContentStatus(sample)==MaaCapture.ProtectedContentStatus.MASKED, "masked status");
+        sample.protected_content_status=99;
+        check(MaaCapture.protectedContentStatus(sample)==MaaCapture.ProtectedContentStatus.UNKNOWN, "unknown status");
+        boolean rejected=false;
+        try { new MaaCapture.CapturePolicy(0,0,-1,0,0,0); } catch(IllegalArgumentException e) { rejected=true; }
+        check(rejected, "negative native age rejected");
+        rejected=false;
+        try { new MaaCapture.CapturePolicy(64); } catch(IllegalArgumentException e) { rejected=true; }
+        check(rejected, "unknown policy rejected");
+    }
     public static void main(String[] args) throws Exception {
+        abi4LayoutAndValidation();
+        if(args.length==1 && args[0].equals("--layout-only")) {
+            System.out.println("Java ABI 4 layout tests passed: " + checks + " checks");
+            return;
+        }
         callbackErrors();
         lifetimes();
         System.out.println("Java callback tests passed: " + checks + " checks");

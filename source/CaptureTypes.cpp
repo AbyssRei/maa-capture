@@ -20,10 +20,10 @@ uint32_t target_scope(const MaaWSCaptureTarget& t) {
     }
 }
 bool method_capabilities(uint64_t method, MaaWSMethodCapabilities& i, MaaWSError& e) {
-    i = {}; i.struct_size = sizeof(i); i.method = method;
     if (!method || (method & (method - 1)) || method > Method_ScreenCaptureKit) {
         e = capture_error(MAA_WS_INVALID_ARGUMENT, MAA_WS_STAGE_CREATE, "Expected a single known method bit", method); return false;
     }
+    i = {}; i.struct_size = sizeof(i); i.method = method;
     i.platforms = method < Method_PipeWire ? MAA_WS_PLATFORM_WINDOWS : method == Method_ScreenCaptureKit ? MAA_WS_PLATFORM_MACOS : MAA_WS_PLATFORM_LINUX;
     i.scopes = method == Method_DXGI_DesktopDup || method == Method_Wlr ? MAA_WS_SCOPE_SCREEN
         : method == Method_PipeWire ? MAA_WS_SCOPE_SOURCE
@@ -49,15 +49,21 @@ bool method_behavior(uint64_t method, MaaWSMethodBehavior& i, MaaWSError& e) {
 bool validate_options(const CaptureOptions& o, MaaWSError& e) {
     const auto& t = o.target;
     const auto invalid = [&](const char* text) { e = capture_error(MAA_WS_INVALID_ARGUMENT, MAA_WS_STAGE_CREATE, text); return false; };
-    if (o.policy_flags & ~31ULL) return invalid("Unknown capture policy flags");
-    if ((o.policy_flags & MAA_WS_POLICY_FRAMEPOOL_CACHE) && (current_platform() != MAA_WS_PLATFORM_WINDOWS || !MWS_FRAMEPOOL_AVAILABLE ||
+    constexpr uint64_t known = MAA_WS_POLICY_FRAMEPOOL_CACHE | MAA_WS_POLICY_DXGI_CACHE |
+        MAA_WS_POLICY_STRICT_BACKGROUND | MAA_WS_POLICY_FRESH_ONLY | MAA_WS_POLICY_DIAGNOSTICS | MAA_WS_POLICY_PIPEWIRE_CACHE;
+    if (o.policy.flags & ~known) return invalid("Unknown capture policy flags");
+    if (o.policy.max_native_sample_age_ns || (o.policy.flags & MAA_WS_POLICY_PIPEWIRE_CACHE)) {
+        e = capture_error(MAA_WS_UNSUPPORTED_OPTION, MAA_WS_STAGE_CREATE, "Requested ABI 4 policy is not implemented");
+        return false;
+    }
+    if ((o.policy.flags & MAA_WS_POLICY_FRAMEPOOL_CACHE) && (current_platform() != MAA_WS_PLATFORM_WINDOWS || !MWS_FRAMEPOOL_AVAILABLE ||
         t.type != MAA_WS_TARGET_WINDOW || (o.methods && !(o.methods & Method_FramePool)))) {
         e = capture_error(MAA_WS_UNSUPPORTED_OPTION, MAA_WS_STAGE_CREATE, "FramePool caching requires an available authorized FramePool window backend"); return false;
     }
-    if ((o.policy_flags & (MAA_WS_POLICY_DXGI_CACHE | MAA_WS_POLICY_STRICT_BACKGROUND)) && current_platform() != MAA_WS_PLATFORM_WINDOWS) {
+    if ((o.policy.flags & (MAA_WS_POLICY_DXGI_CACHE | MAA_WS_POLICY_STRICT_BACKGROUND)) && current_platform() != MAA_WS_PLATFORM_WINDOWS) {
         e = capture_error(MAA_WS_UNSUPPORTED_OPTION, MAA_WS_STAGE_CREATE, "Requested policy requires Windows native backends"); return false;
     }
-    if ((o.max_sample_age_ns || (o.policy_flags & MAA_WS_POLICY_FRESH_ONLY)) && t.type == MAA_WS_TARGET_CUSTOM) {
+    if ((o.policy.max_sample_age_ns || (o.policy.flags & MAA_WS_POLICY_FRESH_ONLY)) && t.type == MAA_WS_TARGET_CUSTOM) {
         e = capture_error(MAA_WS_UNSUPPORTED_OPTION, MAA_WS_STAGE_CREATE, "Custom providers cannot certify native sampling freshness"); return false;
     }
     if (t.struct_size != sizeof(MaaWSCaptureTarget) || t.reserved ||
@@ -78,7 +84,7 @@ bool validate_options(const CaptureOptions& o, MaaWSError& e) {
     case MAA_WS_TARGET_CUSTOM:
         if (!t.source_key[0] || t.window_id || t.process_id || t.pipewire_fd || t.node_id || t.output_index || t.socket_name[0]) return invalid("Custom requires source key and declared scope");
         if (o.methods) return invalid("Custom targets do not accept builtin method bits");
-        if (o.policy_flags & (MAA_WS_POLICY_STRICT_BACKGROUND | MAA_WS_POLICY_DXGI_CACHE)) {
+        if (o.policy.flags & (MAA_WS_POLICY_STRICT_BACKGROUND | MAA_WS_POLICY_DXGI_CACHE)) {
             e = capture_error(MAA_WS_UNSUPPORTED_OPTION, MAA_WS_STAGE_CREATE, "Custom provider behavior cannot satisfy native policies"); return false;
         }
         return true;
@@ -105,7 +111,7 @@ bool validate_options(const CaptureOptions& o, MaaWSError& e) {
         e = capture_error(MAA_WS_METHOD_UNAVAILABLE, MAA_WS_STAGE_CREATE, "Requested method is unknown, unbuilt, or outside target scope", o.methods); return false;
     }
     candidates = o.methods ? o.methods : candidates;
-    if (o.policy_flags & MAA_WS_POLICY_STRICT_BACKGROUND) {
+    if (o.policy.flags & MAA_WS_POLICY_STRICT_BACKGROUND) {
         uint64_t safe = 0;
         for (uint64_t bit = 1; bit <= Method_ScreenCaptureKit; bit <<= 1) if (candidates & bit) {
             MaaWSMethodBehavior behavior {}; method_behavior(bit, behavior, e);
@@ -114,7 +120,7 @@ bool validate_options(const CaptureOptions& o, MaaWSError& e) {
         candidates = safe;
         if (!candidates) { e = capture_error(MAA_WS_UNSUPPORTED_OPTION, MAA_WS_STAGE_CREATE, "No authorized method satisfies strict background policy", o.methods); return false; }
     }
-    if ((o.policy_flags & MAA_WS_POLICY_DXGI_CACHE) && !(candidates & (Method_DXGI_DesktopDup | Method_DXGI_DesktopDup_Window))) {
+    if ((o.policy.flags & MAA_WS_POLICY_DXGI_CACHE) && !(candidates & (Method_DXGI_DesktopDup | Method_DXGI_DesktopDup_Window))) {
         e = capture_error(MAA_WS_UNSUPPORTED_OPTION, MAA_WS_STAGE_CREATE, "DXGI caching requires an authorized DXGI backend after policy filtering"); return false;
     }
     e = capture_error(MAA_WS_OK, 0, ""); return true;

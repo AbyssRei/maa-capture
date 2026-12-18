@@ -1,7 +1,7 @@
 # 构建与验证
 
 需要 CMake 3.21+、C++20；Windows SDK 10.0.22000+ 可启用 FramePool，
-macOS 需要 14+ SDK 和 ScreenCaptureKit；Linux 的 PipeWire/libdrm/wayland-client 按探测启用。
+macOS 需要 14+ SDK 和 ScreenCaptureKit；Linux 的 Wlr 按 wayland-client 探测启用；当前 ABI 4 暂不编入 PipeWire，即使请求 MWS_ENABLE_PIPEWIRE=ON 也不会启用。
 
 ```powershell
 python scripts/check-project.py
@@ -43,7 +43,10 @@ ctest --test-dir build-desktop -C Release --output-on-failure
 
 这会将 windows_desktop 加入 CTest；无交互桌面的 CI 保持默认 OFF。
 桌面测试父进程的 180 秒超时是测试保护，不代表库支持硬取消。
-ABI 3 的 [Python 旧库回归](../bindings/python/tests/test_old_library.py)以 ABI 2 原生库为输入，确认新绑定在初始化前拒绝旧库。[旧 C 调用方回归](../scripts/check-legacy-c-consumer.py)以 ABI 3 安装目录为输入，确认 ABI 2 调用方拒绝新库；若绕过版本检查，新的帧采样查询仍拒绝旧尺寸，且不写入旧缓冲。两项均不表示 ABI 2 与 ABI 3 可以混用。
+[Python 旧库回归](../bindings/python/tests/test_old_library.py)使用 ABI 3 库验证新绑定拒绝错代加载。[C 切换回归](../scripts/check-legacy-c-consumer.py)用 ABI 4 安装目录验证 25 个导出、ABI 3 调用方版本拒绝、旧配置拒绝及旧采样尺寸不写入。
+
+Windows x64 CI 额外运行反向错代检查。C 切换脚本的 `--build-abi3 <新目录>` 需要完整 Git 历史，从脚本固定的 `07f9222e` 构建 Release、FramePool OFF 的真实 ABI 3 SDK。完成当前绑定的编译及同代运行后，在仓库根目录运行 `./scripts/check-abi3-bindings.ps1 -NativeDir <新目录>/sdk/bin`（Rust 仍链接当前 ABI 4 导入库）。[六语言检查](../scripts/check-abi3-bindings.ps1)使用独立进程，只有明确的 ABI 不匹配才通过，缺少依赖或其他创建错误均失败。旧 SDK 仅用于测试，不加入分发包。
+
 `maa_capture_desktop --soak-seconds 120 --output <新目录>` 另外执行持续流及句柄/GDI 对象稳定性检查；
 这不是 Qt 应用 QThread 或冻结包的验收。
 当前持续流组合启用缓存（可用时）、严格后台、限量诊断、5 秒采样年龄/连接/首帧预算和 500ms 取图预算。

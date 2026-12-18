@@ -1,9 +1,9 @@
-use maa_capture::{CaptureFrame, Manager, Target};
+use maa_capture::{CaptureOptions,CaptureFrame, Manager, Target};
 use std::cell::Cell;
 use std::rc::Rc;
 
 fn frame() -> CaptureFrame { CaptureFrame::provider("test", vec![10,20,30,255], 1,1,4,4,8).unwrap() }
-fn manager() -> Manager { Manager::new(Target::custom("test",8).unwrap(),0).unwrap() }
+fn manager() -> Manager { Manager::new(CaptureOptions::new(Target::custom("test",8).unwrap())).unwrap() }
 
 #[test]
 fn existing_lifecycle_and_registration() {

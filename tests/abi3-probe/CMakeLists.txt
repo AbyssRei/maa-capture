@@ -1,0 +1,13 @@
+cmake_minimum_required(VERSION 3.21)
+project(abi3_baseline LANGUAGES C CXX)
+find_package(maa-capture CONFIG REQUIRED)
+add_executable(abi3_baseline probe.c layout.cpp)
+target_compile_features(abi3_baseline PRIVATE c_std_11 cxx_std_20)
+target_link_libraries(abi3_baseline PRIVATE maa-capture::maa-capture)
+# Retain the original ABI 3 candidate only as historical comparison.
+add_executable(abi3_candidate candidate.c)
+target_compile_features(abi3_candidate PRIVATE c_std_11)
+target_link_libraries(abi3_candidate PRIVATE maa-capture::maa-capture)
+add_executable(abi4_model abi4_model.c)
+target_compile_features(abi4_model PRIVATE c_std_11)
+target_include_directories(abi4_model PRIVATE $<TARGET_PROPERTY:maa-capture::maa-capture,INTERFACE_INCLUDE_DIRECTORIES>)

@@ -32,25 +32,20 @@ public uint scope;
 [MarshalAs(UnmanagedType.ByValArray, SizeConst=512)] public byte[] source_key;
 [MarshalAs(UnmanagedType.ByValArray, SizeConst=256)] public byte[] socket_name;
 }
+[StructLayout(LayoutKind.Sequential)] public struct MaaWSCapturePolicy {
+public ulong flags;
+public ulong max_sample_age_ns;
+public ulong max_native_sample_age_ns;
+public ulong connect_timeout_ns;
+public ulong capture_timeout_ns;
+public ulong first_frame_timeout_ns;
+}
 [StructLayout(LayoutKind.Sequential)] public struct MaaWSCaptureOptions {
 public uint struct_size;
 public uint reserved;
 public MaaWSCaptureTarget target;
 public ulong methods;
-}
-[StructLayout(LayoutKind.Sequential)] public struct MaaWSCapturePolicy {
-public uint struct_size;
-public uint reserved;
-public ulong flags;
-}
-[StructLayout(LayoutKind.Sequential)] public struct MaaWSAdvancedCapturePolicy {
-public uint struct_size;
-public uint reserved;
-public ulong flags;
-public ulong max_sample_age_ns;
-public ulong connect_timeout_ns;
-public ulong capture_timeout_ns;
-public ulong first_frame_timeout_ns;
+public MaaWSCapturePolicy policy;
 }
 [StructLayout(LayoutKind.Sequential)] public struct MaaWSMethodBehavior {
 public uint struct_size;
@@ -68,6 +63,8 @@ public ulong session_id;
 public ulong native_sampled_at_ns;
 public uint native_clock;
 public uint reserved;
+public uint protected_content_status;
+public uint reserved2;
 }
 [StructLayout(LayoutKind.Sequential)] public struct MaaWSMonitorInfo {
 public uint struct_size;

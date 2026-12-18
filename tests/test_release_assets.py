@@ -58,6 +58,27 @@ class ProvenanceTests(unittest.TestCase):
         (self.folder/f"maa_capture-{self.version}.tar.gz").write_bytes(b"changed")
         with self.assertRaisesRegex(RuntimeError,"hash mismatch"):
             release.check(self.folder,self.version)
+    def test_abi4_roundtrip(self):
+        self.make_assets(source_abi=4)
+        release.check(self.folder,self.version,True,self.native)
+        release.check(self.folder,self.version)
+    def test_abi4_rejects_abi3_native(self):
+        self.make_assets(source_abi=4,platform_abis={"linux-x64":3})
+        with self.assertRaisesRegex(RuntimeError,"linux-x64 expected 4, got 3"):
+            release.check(self.folder,self.version,True,self.native)
+    def test_abi4_offline_rejects_abi3_provenance(self):
+        self.make_assets(source_abi=4)
+        release.check(self.folder,self.version,True,self.native)
+        path=self.folder/f"maa-capture-v{self.version}-provenance.json"
+        before=hashlib.sha256(path.read_bytes()).hexdigest()
+        info=json.loads(path.read_bytes())
+        info["builds"]["macos-arm64"]["abi"]=3
+        path.write_text(json.dumps(info),encoding="utf-8")
+        after=hashlib.sha256(path.read_bytes()).hexdigest()
+        sums=self.folder/"SHA256SUMS"
+        sums.write_text(sums.read_text().replace(before,after),encoding="utf-8")
+        with self.assertRaisesRegex(RuntimeError,"macos-arm64 expected 4, got 3"):
+            release.check(self.folder,self.version)
     def test_abi2_roundtrip(self):
         self.version="2.0.0"
         self.make_assets(source_abi=2)

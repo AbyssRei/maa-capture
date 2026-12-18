@@ -6,7 +6,6 @@ import (
 	"fmt"
 	capture "maa_capture"
 	"os"
-	"strings"
 )
 
 func main() {
@@ -17,12 +16,19 @@ func main() {
 	if e != nil {
 		panic(e)
 	}
-	manager, e := capture.NewManager(target, 0)
+	manager, e := capture.NewManager(capture.CaptureOptions{Target: target})
+	if len(os.Args) == 2 && os.Args[1] == "--reject-abi3" {
+		if manager != nil || e == nil || e.Error() != "expected ABI 4, got 3" {
+			panic(fmt.Sprintf("expected ABI 3 rejection, got %v", e))
+		}
+		fmt.Println("Go ABI 3 library rejected")
+		return
+	}
 	if e != nil {
 		panic(e)
 	}
 	defer manager.Close()
-	if invalid, err := capture.NewManagerWithPolicy(target, 0, true); err == nil {
+	if invalid, err := capture.NewManager(capture.CaptureOptions{Target: target, Policy: capture.CapturePolicy{Flags: capture.PolicyFramePoolCache}}); err == nil {
 		invalid.Close()
 		panic("policy silently accepted")
 	}
@@ -45,7 +51,7 @@ func main() {
 	if e != nil || f.Data[0] != 10 || f.Channels != 3 {
 		panic(fmt.Sprintf("invalid frame: %+v, error=%v, native=%+v", f, e, manager.LastError()))
 	}
-	if f.Sample.Sample_id != 0 || f.Sample.Sampled_at_ns != 0 || f.Sample.Native_sampled_at_ns != 0 || f.Sample.Native_clock != 0 || f.Sample.Reserved != 0 {
+	if f.Sample.Sample_id != 0 || f.Sample.Sampled_at_ns != 0 || f.Sample.Native_sampled_at_ns != 0 || f.Sample.Native_clock != 0 || f.Sample.Reserved != 0 || f.Sample.Reserved2 != 0 || f.Sample.Protected_content_status != capture.ProtectedContentUnknown {
 		panic("invented provider sampling")
 	}
 	manager.Inactive()
@@ -60,8 +66,8 @@ func main() {
 		nativePath = "maa-capture.dll"
 	}
 	capture.SetLibPath(nativePath)
-	advanced, err := capture.NewManagerAdvanced(target, 0, capture.CapturePolicy{ConnectTimeoutNs: 1000000000})
-	if err != nil && !strings.Contains(err.Error(), "does not support advanced") {
+	advanced, err := capture.NewManager(capture.CaptureOptions{Target: target, Policy: capture.CapturePolicy{ConnectTimeoutNs: 1000000000}})
+	if err != nil {
 		panic(err)
 	}
 	if advanced != nil {
@@ -97,5 +103,5 @@ func main() {
 			panic("behavior")
 		}
 	}
-	fmt.Println("Go cgo ABI 3 OK")
+	fmt.Println("Go cgo ABI 4 OK")
 }
