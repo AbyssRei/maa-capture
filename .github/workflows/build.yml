@@ -184,6 +184,80 @@ jobs:
           name: native-${{ matrix.platform }}
           path: native/
           if-no-files-found: error
+  pipewire-regression:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+        with: {persist-credentials: false}
+      - name: Prepare isolated test dependencies
+        run: |
+          MWS_PW_REPORT="$RUNNER_TEMP/pipewire-report"
+          echo "MWS_PW_REPORT=$MWS_PW_REPORT" >> "$GITHUB_ENV"
+          mkdir "$MWS_PW_REPORT"
+          date +%s > "$MWS_PW_REPORT/started.txt"
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake ninja-build g++ pkg-config linux-libc-dev libdrm-dev \
+            libpipewire-0.3-dev libspa-0.2-dev pipewire-bin libpipewire-0.3-modules \
+            libspa-0.2-modules wireplumber dbus-daemon
+          {
+            source /etc/os-release
+            echo "$PRETTY_NAME"
+            uname -rm
+            echo "GCC $(g++ -dumpfullversion)"
+            cmake --version
+            python3 --version
+            pipewire --version
+            wireplumber --version
+            echo "SPA $(pkg-config --modversion libspa-0.2)"
+            echo "libdrm $(pkg-config --modversion libdrm)"
+          } | tee "$MWS_PW_REPORT/environment.txt"
+      - name: Test PipeWire CI checks offline
+        run: python3 -BI tests/test_pipewire_ci.py
+      - name: Build only the private PipeWire targets
+        run: |
+          cmake -S . -B build-pipewire -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DMWS_BUILD_TESTS=ON -DMWS_BUILD_PIPEWIRE_TESTS=ON \
+            -DMWS_ENABLE_PIPEWIRE=OFF -DMWS_ENABLE_WLR=OFF -DMWS_BUILD_SAMPLES=OFF \
+            2>&1 | python3 -BI scripts/pipewire-ci.py log configure.log
+          cmake --build build-pipewire --parallel 4 --target \
+            maa_pipewire_isolated maa_pipewire_producer maa_pipewire_state \
+            2>&1 | python3 -BI scripts/pipewire-ci.py log build.log
+          python3 -I scripts/pipewire-ci.py inventory build-pipewire
+      - name: Check deterministic PipeWire state transitions
+        run: |
+          ctest --test-dir build-pipewire -L pipewire -E '^pipewire_protocol$' --no-tests=error \
+            --output-junit "$MWS_PW_REPORT/state.xml" --output-on-failure \
+            2>&1 | python3 -BI scripts/pipewire-ci.py log state.log
+          python3 -I scripts/pipewire-ci.py state
+      - name: Run all private PipeWire protocol scenarios
+        run: |
+          ctest --test-dir build-pipewire -R '^pipewire_protocol$' --no-tests=error \
+            --output-junit "$MWS_PW_REPORT/protocol.xml" -V \
+            2>&1 | python3 -BI scripts/pipewire-ci.py log protocol.log
+          python3 -I scripts/pipewire-ci.py protocol
+      - name: Summarize PipeWire checks and collect failure logs
+        if: always()
+        env:
+          MWS_PW_FAILED: ${{ job.status == 'failure' }}
+        run: |
+          if [[ -f scripts/pipewire-ci.py && -n "$MWS_PW_REPORT" ]]; then
+            python3 -I scripts/pipewire-ci.py summary >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo 'PipeWire checks unavailable: checkout incomplete' >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - uses: actions/upload-artifact@v7
+        if: failure()
+        with:
+          name: pipewire-diagnostics-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/pipewire-report/upload/
+          retention-days: 7
+          if-no-files-found: warn
+
   python-binding:
     needs: build
     runs-on: ubuntu-latest
@@ -260,7 +334,7 @@ jobs:
           if ($LASTEXITCODE) { throw 'Final wheel runtime failed' }
   release:
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-    needs: [build, python-binding, final-wheel, source-rebuild]
+    needs: [build, python-binding, final-wheel, source-rebuild, pipewire-regression]
     runs-on: ubuntu-latest
     permissions: {contents: write}
     steps:
@@ -283,7 +357,7 @@ jobs:
           generate_release_notes: true
   publish-pypi:
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-    needs: [final-wheel, source-rebuild]
+    needs: [final-wheel, source-rebuild, pipewire-regression]
     runs-on: ubuntu-latest
     environment: pypi
     env:

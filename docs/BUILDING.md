@@ -33,6 +33,29 @@ ctest --test-dir build-pw -L pipewire --output-on-failure
 
 隔离库保留最多三次连续超时回放，不代表正式 SDK 的默认策略。基线、逐像素负例、重协商实验与后续验收边界见[第 1 批验证记录](BATCH_1_PIPEWIRE_VALIDATION.md)。
 
+### PipeWire CI 与失败诊断
+
+[主工作流](../.github/workflows/build.yml)中的 `pipewire-regression` 在 `ubuntu-26.04` 独立 runner 上与三平台构建并行，限时 15 分钟。只构建隔离库、状态测试与生产者，不安装到 SDK，不参与制品聚合。该任务失败会阻止 Release 和 PyPI，不阻塞其他构建及 wheel 验证，不在 macOS 自动重试范围内。
+
+[验收脚本](../scripts/pipewire-ci.py)核对 CTest 名单、两份 JUnit 和 22 个场景的完成名单；缺项、重复、额外项目或跳过均不能通过。验收名单与执行器有意独立维护：`--list-scenarios` 只枚举，不加载原生库或启动媒体实例；新增场景须同步更新双方。先核对原始 JUnit 中的全部用例和汇总，再逐项确认执行状态，不能过滤失败项后再比较。CTest 汇总必须包含与用例数一致的 `tests` 和值为零的 `failures`、`disabled`、`skipped`；`errors` 可省略，出现时必须为零。每个场景独立进程组，使用短路径私有 socket；通过进程身份、策略元数据和活动链接核实连接。测试库专用计数器记录原生等待、格式变化和断连，正式库不导出这些符号。单场景上限 35 秒，协议入口上限 180 秒；不在取图仍运行时销毁 Manager。
+
+本地复跑 CI 的检查步骤时使用新目录，先完成上面的配置和构建。以下命令从仓库根目录执行：
+
+```sh
+python3 -BI tests/test_pipewire_ci.py
+export MWS_PW_REPORT="$(mktemp -d)"
+python3 -I scripts/pipewire-ci.py inventory build-pw
+ctest --test-dir build-pw -L pipewire -E '^pipewire_protocol$' --no-tests=error --output-junit "$MWS_PW_REPORT/state.xml" --output-on-failure
+python3 -I scripts/pipewire-ci.py state
+ctest --test-dir build-pw -R '^pipewire_protocol$' --no-tests=error --output-junit "$MWS_PW_REPORT/protocol.xml" -V
+python3 -I scripts/pipewire-ci.py protocol
+python3 -I scripts/pipewire-ci.py summary
+```
+
+失败时先查看 Actions 摘要中的首个未完成场景，再查看 `pipewire-diagnostics-<run_id>-<attempt>`（保留 7 天）。诊断包含已产生的构建和测试日志、JUnit、失败场景的进程日志与精简图快照，不收集整个运行目录、环境变量或帧数据。场景控制文件损坏时，摘要提示读取异常；无法确认失败场景或运行目录时跳过场景专属文件，仍收集独立的构建日志、测试日志和 JUnit。此容错仅用于诊断，不放宽验收。`phase=setup`、`capture`、`cleanup` 分别标识准备、取帧及退出阶段。仅在检查通过后计入完成数。该任务不是 Portal、DMA-BUF 或桌面实机验收。
+
+[离线回归](../tests/test_pipewire_ci.py)覆盖名单遗漏、重复、异常 JUnit、日志预算和符号链接过滤。失败时仅上传新建的 `upload` 白名单目录，不上传原始报告目录。场景控制台限 64 KiB，单个子进程文件写入限 4 MiB，生产者控制日志超过 64 KiB 直接失败，不截断后判断帧数。每份原始 JUnit 超过 8 MiB 则拒绝验收。诊断副本中单个进程日志限 1 MiB、图快照限 512 KiB、构建或测试日志和 JUnit 各限 4 MiB，文件内容合计不超过 16 MiB。截断时保留首尾并标记原始字节数；不完整 XML/JSON 另标 `.truncated.txt`。本机复验失败收集时，在新的报告目录完成测试后运行 `MWS_PW_FAILED=true python3 -BI scripts/pipewire-ci.py summary`。
+
 ### 安装及独立消费
 
 安装及独立消费：

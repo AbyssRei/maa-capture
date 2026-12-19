@@ -210,7 +210,7 @@ if(MWS_BUILD_PIPEWIRE_TESTS)
     add_library(maa_pipewire_isolated SHARED ${MWS_COMMON_SOURCES} source/Linux/PipeWireScreencap.cpp)
     target_compile_features(maa_pipewire_isolated PRIVATE cxx_std_20)
     target_include_directories(maa_pipewire_isolated PRIVATE include source)
-    target_compile_definitions(maa_pipewire_isolated PRIVATE MWS_BUILDING_LIBRARY MWS_PIPEWIRE_AVAILABLE=1
+    target_compile_definitions(maa_pipewire_isolated PRIVATE MWS_BUILDING_LIBRARY MWS_PIPEWIRE_AVAILABLE=1 MWS_TEST_PIPEWIRE_EVENTS
         MWS_VERSION="${PROJECT_VERSION}" MWS_COMMIT="${MWS_COMMIT}")
     target_link_libraries(maa_pipewire_isolated PRIVATE PkgConfig::PW_TEST)
     add_executable(maa_pipewire_state tests/pipewire/state.cpp)

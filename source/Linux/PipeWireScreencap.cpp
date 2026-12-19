@@ -29,6 +29,15 @@
 
 MWS_NS_BEGIN
 
+#ifdef MWS_TEST_PIPEWIRE_EVENTS
+// Only the isolated test library, one stream per process. Observe callbacks
+// without touching Manager concurrently or blocking the PipeWire loop.
+static std::atomic<unsigned> wait_count {}, format_count {}, disconnect_count {};
+extern "C" unsigned mws_test_pw_waits() { return wait_count.load(); }
+extern "C" unsigned mws_test_pw_formats() { return format_count.load(); }
+extern "C" unsigned mws_test_pw_disconnects() { return disconnect_count.load(); }
+#endif
+
 // ===========================================================================
 // File-scope helpers
 // ===========================================================================
@@ -478,6 +487,9 @@ PipeWireScreencap::Wait PipeWireScreencap::wait_locked(bool negotiating)
         if (terminal_) return Wait::Disconnected;
         if (!format_.width) return Wait::Invalidated;
         wait_ = Wait::Waiting;
+#ifdef MWS_TEST_PIPEWIRE_EVENTS
+        ++wait_count;
+#endif
     }
     Wait result;
     for (;;) {
@@ -677,6 +689,9 @@ void PipeWireScreencap::change_format(Format format)
     ++generation_;
     incoming_.reset();
     if (wait_ != Wait::Idle) wait_ = Wait::Invalidated;
+#ifdef MWS_TEST_PIPEWIRE_EVENTS
+    ++format_count;
+#endif
     pw_thread_loop_signal(pw_thread_loop_, false);
 }
 
@@ -684,6 +699,9 @@ void PipeWireScreencap::disconnect_stream()
 {
     terminal_ = true;
     connected_ = false;
+#ifdef MWS_TEST_PIPEWIRE_EVENTS
+    ++disconnect_count;
+#endif
     change_format({});
     pw_thread_loop_signal(pw_thread_loop_, false);
 }
