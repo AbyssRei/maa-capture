@@ -30,7 +30,8 @@ template <size_t N> inline bool valid_text(const char (&value)[N]) {
 }
 template <size_t N> inline void copy_text(char (&out)[N], std::string_view value) {
     if (value.size() >= N || value.find('\0') != std::string_view::npos || !valid_utf8(value)) throw std::invalid_argument("Invalid UTF-8 string, capacity or NUL");
-    std::memset(out, 0, N); std::memcpy(out, value.data(), value.size());
+    std::memset(out, 0, N);
+    if (!value.empty()) std::memcpy(out, value.data(), value.size());
 }
 inline MaaWSError capture_error(uint32_t code, uint32_t stage, std::string_view message, uint64_t method = 0, int64_t native = 0, std::string_view domain = {}) {
     MaaWSError e {}; e.struct_size = sizeof(e); e.code = code; e.stage = stage; e.method = method; e.native_code = native;

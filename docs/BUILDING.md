@@ -14,6 +14,27 @@ ctest --test-dir build -C Release --output-on-failure
 Linux/macOS 省略 -A x64。MWS_ENABLE_FRAMEPOOL=OFF 可检查关闭后端的能力报告；
 仍须构建完整测试目标后运行 ctest。MWS_BUILD_SAMPLES/MWS_BUILD_TESTS 控制消费者与回归。
 
+### Linux 隔离 PipeWire 回归
+
+在普通用户会话中安装 PipeWire、SPA、libdrm 开发包，以及 `pipewire`、`pw-dump`、支持 `-p policy` 的 WirePlumber、`dbus-run-session` 和 Python 3.12+。以下命令只增加测试目标，不改变正常 SDK 的方法列表；不需要 Portal 或屏幕共享权限。
+
+```sh
+cmake -S . -B build-pw -G Ninja -DCMAKE_BUILD_TYPE=Release -DMWS_BUILD_PIPEWIRE_TESTS=ON
+cmake --build build-pw --parallel
+ctest --test-dir build-pw -L pipewire --output-on-failure
+```
+
+`-L pipewire` 运行 5 个确定性状态入口和 1 个真实协议入口。用 `ctest --test-dir build-pw -V` 查看全部测试、临时目录和交付记录。不要禁用 Python 断言。
+
+- `pipewire_state`：格式失效、缓存像素隔离及解绑后复验。
+- `pipewire_commit_cancel`、`pipewire_commit_deadline`：最终复验期间取消或超期，要求停用一次且可重连。
+- `pipewire_commit_format`、`pipewire_commit_choice`：SPA 色彩参数、modifier 及固定值与候选值的区分。
+- `pipewire_protocol`：独立 D-Bus、每场景私有 PipeWire 和 WirePlumber、合成 MemFd 视频节点与真实 Manager C 接口。测试完成后关闭私有进程，保留日志。
+
+隔离库保留最多三次连续超时回放，不代表正式 SDK 的默认策略。基线、逐像素负例、重协商实验与后续验收边界见[第 1 批验证记录](BATCH_1_PIPEWIRE_VALIDATION.md)。
+
+### 安装及独立消费
+
 安装及独立消费：
 
 ```powershell

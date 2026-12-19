@@ -37,24 +37,6 @@ MWS_NS_BEGIN
 // loop 等待与持锁
 // ---------------------------------------------------------------------------
 
-// 需持 loop 锁调用; 唤醒可能不来自目标事件, 谓词不成立就继续等
-template <typename Pred>
-static bool loop_wait_until(pw_thread_loop* loop, int timeout_sec, Pred pred)
-{
-    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(timeout_sec);
-    while (!pred()) {
-        auto remain = deadline - std::chrono::steady_clock::now();
-        if (remain <= std::chrono::seconds(0)) {
-            return pred();
-        }
-        int remain_sec = std::max(1, static_cast<int>(std::chrono::duration_cast<std::chrono::seconds>(remain).count()));
-        if (pw_thread_loop_timed_wait(loop, remain_sec) < 0) {
-            return pred();
-        }
-    }
-    return true;
-}
-
 // RAII 持锁: 析构解锁兜底所有返回路径; unlock() 可提前释放 (幂等)
 class LoopLocker
 {
@@ -115,56 +97,54 @@ static const SpaFormatInfo* spa_format_info(enum spa_video_format format)
     return nullptr;
 }
 
-// gamescope 的 Format pod 以 Choice(None) 包装定值, spa_format_video_raw_parse 对此会解析失败,
-// 需回退为手动取 choice 默认值.
-static void parse_video_format(const struct spa_pod* param, uint32_t& width, uint32_t& height, enum spa_video_format& format)
+// SPA treats an uncollectable optional property as absent. A negotiated
+// Format must not silently lose color/layout identity or select a candidate
+// from EnumFormat. Choice(None) is fixed; the SPA parser unwraps its child.
+static bool fixed_video_property(const spa_pod_prop& prop)
 {
-    struct spa_video_info info;
-    if (spa_format_parse(param, &info.media_type, &info.media_subtype) == 0 && info.media_type == SPA_MEDIA_TYPE_video
-        && info.media_subtype == SPA_MEDIA_SUBTYPE_raw && spa_format_video_raw_parse(param, &info.info.raw) == 0) {
-        width = info.info.raw.size.width;
-        height = info.info.raw.size.height;
-        format = static_cast<enum spa_video_format>(info.info.raw.format);
+    char kind; // SPA parser format code for the expected fixed value
+    switch (prop.key) {
+    case SPA_FORMAT_mediaType:
+    case SPA_FORMAT_mediaSubtype:
+    case SPA_FORMAT_VIDEO_format:
+    case SPA_FORMAT_VIDEO_interlaceMode:
+    case SPA_FORMAT_VIDEO_multiviewMode:
+    case SPA_FORMAT_VIDEO_multiviewFlags:
+    case SPA_FORMAT_VIDEO_chromaSite:
+    case SPA_FORMAT_VIDEO_colorRange:
+    case SPA_FORMAT_VIDEO_colorMatrix:
+    case SPA_FORMAT_VIDEO_transferFunction:
+    case SPA_FORMAT_VIDEO_colorPrimaries:
+        kind = 'I'; break;
+    case SPA_FORMAT_VIDEO_size:
+        kind = 'R'; break;
+    case SPA_FORMAT_VIDEO_views:
+        kind = 'i'; break;
+    case SPA_FORMAT_VIDEO_modifier:
+        if (prop.flags & SPA_POD_PROP_FLAG_DONT_FIXATE) return false;
+        kind = 'l'; break;
+    default:
+        return true;
     }
+    const auto* value = &prop.value;
+    if (value->type == SPA_TYPE_Choice &&
+        (!spa_pod_is_choice(value) || SPA_POD_CHOICE_TYPE(value) != SPA_CHOICE_None ||
+         SPA_POD_CHOICE_N_VALUES(value) == 0)) return false;
+    return spa_pod_parser_can_collect(value, kind);
+}
 
-    if (width > 0 && height > 0 && format != SPA_VIDEO_FORMAT_UNKNOWN) {
-        return;
+static spa_video_info_raw parse_video_format(const spa_pod* param)
+{
+    if (!spa_pod_is_object_type(param, SPA_TYPE_OBJECT_Format)) return {};
+    const spa_pod_prop* prop;
+    SPA_POD_OBJECT_FOREACH(reinterpret_cast<const spa_pod_object*>(param), prop) {
+        if (!fixed_video_property(*prop)) return {};
     }
-
-    const struct spa_pod_prop* prop;
-    SPA_POD_OBJECT_FOREACH((struct spa_pod_object*)param, prop)
-    {
-        const struct spa_pod* val = &prop->value;
-        if (prop->key == SPA_FORMAT_VIDEO_size) {
-            if (spa_pod_is_choice(val)) {
-                // choice 的第一个备选值即默认值
-                if (SPA_POD_CHOICE_VALUE_TYPE(val) == SPA_TYPE_Rectangle) {
-                    const struct spa_rectangle* rect = (const struct spa_rectangle*)SPA_POD_CHOICE_VALUES(val);
-                    if (rect->width > 0 && rect->height > 0) {
-                        width = rect->width;
-                        height = rect->height;
-                    }
-                }
-            }
-            else if (spa_pod_is_rectangle(val)) {
-                struct spa_rectangle* rect = static_cast<struct spa_rectangle*>(SPA_POD_BODY(val));
-                if (rect->width > 0 && rect->height > 0) {
-                    width = rect->width;
-                    height = rect->height;
-                }
-            }
-        }
-        else if (prop->key == SPA_FORMAT_VIDEO_format) {
-            if (spa_pod_is_choice(val)) {
-                if (SPA_POD_CHOICE_VALUE_TYPE(val) == SPA_TYPE_Id) {
-                    format = static_cast<enum spa_video_format>(*(uint32_t*)SPA_POD_CHOICE_VALUES(val));
-                }
-            }
-            else if (spa_pod_is_id(val)) {
-                format = static_cast<enum spa_video_format>(*(uint32_t*)SPA_POD_BODY(val));
-            }
-        }
-    }
+    uint32_t type = 0, subtype = 0;
+    spa_video_info_raw raw {};
+    if (spa_format_parse(param, &type, &subtype) < 0 || type != SPA_MEDIA_TYPE_video ||
+        subtype != SPA_MEDIA_SUBTYPE_raw || spa_format_video_raw_parse(param, &raw) < 0) return {};
+    return raw;
 }
 
 // ---------------------------------------------------------------------------
@@ -306,7 +286,7 @@ static const struct spa_pod* make_video_format_pod(struct spa_pod_builder& b, bo
 // ===========================================================================
 
 PipeWireScreencap::PipeWireScreencap(CaptureTarget target)
-    : TargetScreencapBase(target, MAA_WS_METHOD_PIPEWIRE)
+    : TargetScreencapBase(target, MAA_WS_METHOD_PIPEWIRE, true)
     , pipewire_fd_(target.pipewire_fd)
     , portal_source_(target.pipewire_fd >= 0)
     , pipewire_node_id_(target.node_id)
@@ -352,12 +332,13 @@ void PipeWireScreencap::close_internal()
     }
 
     connected_ = false;
-    frame_wanted_ = false;
+    terminal_ = false;
+    wait_ = Wait::Idle;
     frame_timeout_count_ = 0;
-    frame_width_ = 0;
-    frame_height_ = 0;
-    frame_format_ = SPA_VIDEO_FORMAT_UNKNOWN;
-    latest_frame_ = Image();
+    format_ = {};
+    incoming_.reset();
+    ++generation_;
+    published_generation_ = 0;
 }
 
 bool PipeWireScreencap::init()
@@ -374,28 +355,26 @@ bool PipeWireScreencap::init()
         return false;
     }
 
-    // 协商是异步的, 节点不存在等失败在此超时
-    static constexpr int kNegotiationTimeoutSec = 3;
-    bool negotiated = false;
     {
         LoopLocker lock(pw_thread_loop_);
-        negotiated = loop_wait_until(pw_thread_loop_, kNegotiationTimeoutSec, [this]() { return frame_width_ > 0 && frame_height_ > 0; });
+        const auto result = wait_locked(true);
+        if (result == Wait::Ready) {
+            connected_ = true;
+            return true;
+        }
+        if (result != Wait::Interrupted)
+            error_ = capture_error(result == Wait::Timeout ? MAA_WS_TIMEOUT : MAA_WS_CAPTURE_FAILED,
+                                   MAA_WS_STAGE_CONNECT, "PipeWire format negotiation failed", method_);
     }
-    if (!negotiated) {
-        // close_internal 会等 loop 线程退出, 不能在持锁状态下调用
-        LogError << "PipeWire format negotiation timed out";
-        close_internal();
-        return false;
-    }
-
-    connected_ = true;
-    LogInfo << "PipeWire screencap ready" << VAR(frame_width_) << VAR(frame_height_);
-    return true;
+    close_internal(); // Never stop the loop under its lock.
+    return false;
 }
 
 void PipeWireScreencap::close()
 {
+    std::lock_guard guard(capture_mutex_);
     close_internal();
+    invalidate_session();
 }
 
 bool PipeWireScreencap::connected() const
@@ -412,6 +391,7 @@ void PipeWireScreencap::inactive()
     // 停流使 producer 停止渲染; 已停用时为 no-op
     LoopLocker lock(pw_thread_loop_);
     pw_stream_set_active(pw_stream_, false);
+    published_generation_ = 0;
     frame_timeout_count_ = 0;
 }
 
@@ -421,70 +401,101 @@ void PipeWireScreencap::inactive()
 
 std::optional<Image> PipeWireScreencap::capture_image()
 {
-    // 独立库接口没有独立 init() 阶段：首次调用时惰性建连
-    if (!connected_ && !init()) {
-        return std::nullopt;
+    if (pw_thread_loop_ && !connected_) {
+        error_ = capture_error(MAA_WS_TARGET_CHANGED, MAA_WS_STAGE_CAPTURE, "PipeWire stream disconnected", method_);
+        return {};
     }
+    if (!pw_thread_loop_ && !init()) return {};
 
     LoopLocker lock(pw_thread_loop_);
-
-    // 已激活时为 no-op; 覆盖 inactive() 停流后的重新激活
-    pw_stream_set_active(pw_stream_, true);
-
-    // 每次截图都需新帧, 上一帧仅作超时回退
-    static constexpr int kFrameTimeoutSec = 3;
-    static constexpr int kMaxConsecutiveFrameTimeouts = 3;
-    if (!wait_for_frame_locked(kFrameTimeoutSec)) {
-        if (!connected_) {
-            LogError << "PipeWire connection lost while waiting for frame";
-            return std::nullopt;
-        }
-
-        ++frame_timeout_count_;
-        if (latest_frame_.empty()) {
-            LogError << "Timeout waiting for PipeWire frame";
-            return std::nullopt;
-        }
-        if (frame_timeout_count_ > kMaxConsecutiveFrameTimeouts) {
-            LogError << "PipeWire producer appears dead after " << frame_timeout_count_ << " consecutive frame timeouts";
-            return std::nullopt;
-        }
-        // producer 卡顿 (游戏加载/暂停) 时不送帧; 交付上一帧让识别走常规 miss 路径而非控制器硬失败
-        LogWarn << "Timeout waiting for PipeWire frame, delivering last frame";
-    }
-    else {
+    if (published_generation_ && published_generation_ != generation_) {
+        // Do not count timeouts from a previous format against a new one.
+        published_generation_ = 0;
         frame_timeout_count_ = 0;
     }
-
-    // 浅拷贝 (共享底层缓冲) 后在锁外转换, 以免停摆 loop 线程
-    Image raw = latest_frame_;
-    enum spa_video_format format = frame_format_;
+    if (pw_stream_set_active(pw_stream_, true) < 0) {
+        error_ = capture_error(MAA_WS_CAPTURE_FAILED, MAA_WS_STAGE_CAPTURE, "Cannot activate PipeWire stream", method_);
+        return {};
+    }
+    switch (wait_locked(false)) {
+    case Wait::Ready: break;
+    case Wait::Interrupted: return {};
+    case Wait::Timeout:
+        // Preserve the legacy three-replay limit in the isolated build. Only
+        // the public publisher owns a replayable frame and its sample identity.
+        if (frame_timeout_count_ < 4) ++frame_timeout_count_;
+        error_ = frame_timeout_count_ <= 3
+            ? capture_error(MAA_WS_TIMEOUT, MAA_WS_STAGE_CAPTURE, "No new PipeWire frame", method_)
+            : capture_error(MAA_WS_CAPTURE_FAILED, MAA_WS_STAGE_CAPTURE, "PipeWire producer stalled", method_);
+        return {};
+    case Wait::Disconnected:
+        error_ = capture_error(MAA_WS_TARGET_CHANGED, MAA_WS_STAGE_CAPTURE, "PipeWire stream disconnected", method_);
+        return {};
+    case Wait::Invalidated:
+        error_ = capture_error(MAA_WS_LAYOUT_CHANGED, MAA_WS_STAGE_CAPTURE, "PipeWire format invalidated", method_);
+        return {};
+    default:
+        error_ = capture_error(MAA_WS_CAPTURE_FAILED, MAA_WS_STAGE_CAPTURE, "PipeWire buffer or wait failed", method_);
+        return {};
+    }
+    auto raw = std::move(*incoming_);
+    incoming_.reset();
     lock.unlock();
-
-    const SpaFormatInfo* fmt_info = spa_format_info(format);
-    if (!fmt_info) {
-        LogError << "Unsupported video format" << VAR(static_cast<int>(format));
-        return std::nullopt;
-    }
-
-    if (fmt_info->conversion == COLOR_NONE) {
-        return raw;
-    }
-
+    frame_timeout_count_ = 0;
+    invalidate_cache("new_sample");
+    const auto* info = spa_format_info(raw.format.pixel);
     Image converted;
-    cvt_color(raw, converted, fmt_info->conversion);
+    if (info->conversion == COLOR_NONE) converted = std::move(raw.image);
+    else cvt_color(raw.image, converted, info->conversion);
+    published_generation_ = raw.generation;
     return converted;
 }
 
-// 需持 loop 锁调用; 置位 frame_wanted_ 等新帧, 超时取消请求
-bool PipeWireScreencap::wait_for_frame_locked(int timeout_sec)
+bool PipeWireScreencap::validate_pending_frame(const CaptureFrame& frame)
 {
-    frame_wanted_ = true;
-    bool got_frame = loop_wait_until(pw_thread_loop_, timeout_sec, [this]() { return !frame_wanted_; });
-    if (!got_frame) {
-        frame_wanted_ = false;
+    std::lock_guard guard(capture_mutex_);
+    if (!TargetScreencapBase::validate_pending_frame(frame)) return false;
+    if (pw_thread_loop_) {
+        LoopLocker lock(pw_thread_loop_);
+        if (connected_ && !terminal_) {
+            if (published_generation_ == generation_ && frame.sample.sample_id == next_sample_ &&
+                frame.source.pixel_width == format_.width && frame.source.pixel_height == format_.height) return true;
+            error_ = capture_error(MAA_WS_LAYOUT_CHANGED, MAA_WS_STAGE_CAPTURE, "PipeWire sample format expired", method_);
+            return false;
+        }
     }
-    return got_frame;
+    error_ = capture_error(MAA_WS_TARGET_CHANGED, MAA_WS_STAGE_CAPTURE, "PipeWire sample no longer current", method_);
+    return false;
+}
+
+// Caller holds the loop lock. Cancellation has no loop callback, so poll it
+// without restarting the overall timeout on unrelated wakeups.
+PipeWireScreencap::Wait PipeWireScreencap::wait_locked(bool negotiating)
+{
+    using namespace std::chrono;
+    const auto deadline = steady_clock::now() + seconds(3);
+    if (!negotiating) {
+        if (terminal_) return Wait::Disconnected;
+        if (!format_.width) return Wait::Invalidated;
+        wait_ = Wait::Waiting;
+    }
+    Wait result;
+    for (;;) {
+        if (operation_ && !operation_->check(error_, method_)) { result = Wait::Interrupted; break; }
+        if (terminal_) { result = Wait::Disconnected; break; }
+        if (negotiating && format_.width) { result = Wait::Ready; break; }
+        if (!negotiating && wait_ != Wait::Waiting) { result = wait_; break; }
+        auto remaining = duration_cast<nanoseconds>(deadline - steady_clock::now());
+        if (remaining <= nanoseconds::zero()) { result = Wait::Timeout; break; }
+        if (operation_) remaining = std::min(remaining, duration_cast<nanoseconds>(milliseconds(operation_->poll_ms())));
+        timespec until {};
+        if (pw_thread_loop_get_time(pw_thread_loop_, &until, remaining.count()) < 0) { result = Wait::Failed; break; }
+        int rc = pw_thread_loop_timed_wait_full(pw_thread_loop_, &until);
+        if (rc < 0 && rc != -ETIMEDOUT && rc != -EINTR) { result = Wait::Failed; break; }
+    }
+    wait_ = Wait::Idle;
+    if (result != Wait::Ready) incoming_.reset();
+    return result;
 }
 
 // ===========================================================================
@@ -535,7 +546,7 @@ bool PipeWireScreencap::pw_init()
         .version = PW_VERSION_CORE_EVENTS,
         .error = pw_on_core_error,
     };
-    pw_core_add_listener(pw_core_, &core_hook_, &core_events, this);
+    if (pw_core_add_listener(pw_core_, &core_hook_, &core_events, this) < 0) return false;
 
     return true;
 }
@@ -558,6 +569,7 @@ bool PipeWireScreencap::pw_create_stream()
         .version = PW_VERSION_STREAM_EVENTS,
         .state_changed = pw_on_stream_state_changed,
         .param_changed = pw_on_stream_param_changed,
+        .add_buffer = tag_buffer,
         .process = pw_on_stream_process,
     };
     spa_zero(stream_hook_);
@@ -618,7 +630,7 @@ void PipeWireScreencap::pw_on_core_error(void* data, uint32_t id, int seq, int r
     LogError << "PipeWire core error: id=" << id << " seq=" << seq << " res=" << res << " msg=" << (message ? message : "");
 
     if (id == PW_ID_CORE && res == -EPIPE) {
-        self->connected_ = false;
+        self->disconnect_stream();
     }
 }
 
@@ -633,11 +645,11 @@ void PipeWireScreencap::pw_on_stream_state_changed(
 
     if (new_state == PW_STREAM_STATE_ERROR) {
         LogError << "PipeWire stream error: " << (error ? error : "(unknown)");
-        self->connected_ = false;
+        self->disconnect_stream();
     }
     else if (new_state == PW_STREAM_STATE_UNCONNECTED) {
         LogError << "PipeWire stream disconnected";
-        self->connected_ = false;
+        self->disconnect_stream();
     }
 }
 
@@ -645,31 +657,42 @@ void PipeWireScreencap::pw_on_stream_param_changed(void* data, uint32_t id, cons
 {
     auto* self = static_cast<PipeWireScreencap*>(data);
 
-    if (!param || id != SPA_PARAM_Format) {
-        return;
+    if (id != SPA_PARAM_Format || self->terminal_) return;
+    Format format;
+    if (param) {
+        const auto raw = parse_video_format(param);
+        if (raw.size.width && raw.size.height && spa_format_info(raw.format)) {
+            format = {raw.size.width, raw.size.height, raw.format, raw.flags, raw.modifier,
+                      raw.color_range, raw.color_matrix, raw.transfer_function, raw.color_primaries,
+                      raw.chroma_site, raw.interlace_mode, raw.views, raw.multiview_mode, raw.multiview_flags};
+        }
     }
+    self->change_format(format);
+}
 
-    uint32_t width = 0;
-    uint32_t height = 0;
-    enum spa_video_format format = SPA_VIDEO_FORMAT_UNKNOWN;
-    parse_video_format(param, width, height, format);
+void PipeWireScreencap::change_format(Format format)
+{
+    if (format == format_) return;
+    format_ = format;
+    ++generation_;
+    incoming_.reset();
+    if (wait_ != Wait::Idle) wait_ = Wait::Invalidated;
+    pw_thread_loop_signal(pw_thread_loop_, false);
+}
 
-    const SpaFormatInfo* fmt_info = spa_format_info(format);
-    if (!fmt_info) {
-        LogError << "Unsupported negotiated video format" << VAR(static_cast<int>(format));
-        return;
-    }
-    if (width == 0 || height == 0) {
-        LogError << "Format negotiation did not include a valid frame size";
-        return;
-    }
+void PipeWireScreencap::disconnect_stream()
+{
+    terminal_ = true;
+    connected_ = false;
+    change_format({});
+    pw_thread_loop_signal(pw_thread_loop_, false);
+}
 
-    self->frame_width_ = static_cast<int>(width);
-    self->frame_height_ = static_cast<int>(height);
-    self->frame_format_ = format;
-
-    // init() 在 loop 锁内等待协商结果
-    pw_thread_loop_signal(self->pw_thread_loop_, false);
+void PipeWireScreencap::tag_buffer(void* data, pw_buffer* buffer)
+{
+    // A buffer from an earlier negotiation must not revive after A -> B -> A.
+    auto* self = static_cast<PipeWireScreencap*>(data);
+    buffer->user_data = reinterpret_cast<void*>(static_cast<uintptr_t>(self->generation_));
 }
 
 void PipeWireScreencap::pw_on_stream_process(void* data)
@@ -689,24 +712,20 @@ void PipeWireScreencap::pw_on_stream_process(void* data)
         return;
     }
 
-    struct spa_buffer* spa_buf = latest->buffer;
-    if (!spa_buf || spa_buf->n_datas < 1) {
-        pw_stream_queue_buffer(self->pw_stream_, latest);
-        return;
+    const bool requested = self->wait_ == Wait::Waiting && !self->terminal_ &&
+        reinterpret_cast<uintptr_t>(latest->user_data) == self->generation_;
+    bool copied = false;
+    if (requested) {
+        try {
+            auto* buf = latest->buffer;
+            copied = buf && buf->n_datas && buf->datas && self->copy_raw_frame(buf);
+        } catch (...) { /* No C++ exception may escape the PipeWire callback. */ }
     }
-
-    // 空闲时逐帧拷贝会占满 CPU
-    if (!self->frame_wanted_) {
-        pw_stream_queue_buffer(self->pw_stream_, latest);
-        return;
-    }
-
-    if (self->copy_raw_frame(spa_buf)) {
-        self->frame_wanted_ = false;
+    const int rc = pw_stream_queue_buffer(self->pw_stream_, latest);
+    if (requested && self->wait_ == Wait::Waiting) {
+        self->wait_ = copied && rc >= 0 ? Wait::Ready : Wait::Failed;
         pw_thread_loop_signal(self->pw_thread_loop_, false);
     }
-
-    pw_stream_queue_buffer(self->pw_stream_, latest);
 }
 
 // ===========================================================================
@@ -715,37 +734,27 @@ void PipeWireScreencap::pw_on_stream_process(void* data)
 
 bool PipeWireScreencap::copy_raw_frame(const struct spa_buffer* spa_buf)
 {
-    const SpaFormatInfo* fmt_info = spa_format_info(frame_format_);
-    if (!fmt_info || frame_width_ <= 0 || frame_height_ <= 0) {
-        return false;
-    }
+    const auto width = format_.width, height = format_.height;
+    const auto* info = spa_format_info(format_.pixel);
+    if (!info || !width || !height || width > INT32_MAX / info->channels || height > INT32_MAX) return false;
+    const auto& data = spa_buf->datas[0];
+    const auto* chunk = data.chunk;
+    if (!chunk || !chunk->size || chunk->stride < 0 || (chunk->flags & SPA_CHUNK_FLAG_CORRUPTED)) return false;
+    const uint32_t row_bytes = width * info->channels;
+    const uint32_t stride = chunk->stride ? static_cast<uint32_t>(chunk->stride) : row_bytes;
+    const uint64_t span = uint64_t(height - 1) * stride + row_bytes;
+    if (stride < row_bytes || span > chunk->size || chunk->offset > data.maxsize ||
+        span > data.maxsize - chunk->offset || (!data.data && data.mapoffset)) return false;
 
-    const struct spa_data& data = spa_buf->datas[0];
-
-    // GBM 的 stride padding 使行间不连续; 缺省按紧凑布局
-    int row_bytes = frame_width_ * fmt_info->channels;
-    uint32_t stride = data.chunk ? data.chunk->stride : 0;
-    if (stride == 0) {
-        stride = static_cast<uint32_t>(row_bytes);
+    ScopedBufferMap map(data, chunk->offset + span);
+    if (!map.ptr()) return false;
+    auto* src = static_cast<const uint8_t*>(map.ptr()) + chunk->offset;
+    Image frame(height, width, info->channels);
+    if (stride == row_bytes) std::memcpy(frame.data, src, span);
+    else for (uint32_t row = 0; row < height; ++row) {
+        std::memcpy(frame.data + row * frame.step, src + size_t(row) * stride, row_bytes);
     }
-
-    ScopedBufferMap map(data, static_cast<size_t>(stride) * frame_height_);
-    if (!map.ptr()) {
-        return false;
-    }
-
-    // 每帧分配新缓冲（mws::Image 无 create() 的同尺寸复用语义）
-    Image frame(frame_height_, frame_width_, fmt_info->channels);
-    if (stride == static_cast<uint32_t>(row_bytes)) {
-        std::memcpy(frame.data, map.ptr(), static_cast<size_t>(frame_height_) * stride);
-    }
-    else {
-        for (int row = 0; row < frame_height_; ++row) {
-            std::memcpy(frame.data + static_cast<std::size_t>(row) * frame.step,
-                        static_cast<uint8_t*>(map.ptr()) + static_cast<std::size_t>(row) * stride, row_bytes);
-        }
-    }
-    latest_frame_ = std::move(frame);
+    incoming_.emplace(RawFrame {std::move(frame), format_, generation_});
 
     return true;
 }
