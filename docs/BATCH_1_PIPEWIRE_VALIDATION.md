@@ -120,7 +120,23 @@ python3 -B scripts/generate-ffi.py --check
 - **ABI 与 SDK**：三平台均验证 25 个 `MaaWS` 导出、同代调用、ABI 3 调用方拒绝新库、旧配置拒绝及短采样输出不写入。Windows 上六种新版绑定均拒绝真实 ABI 3 DLL（6/6）。三平台解包消费 SDK 通过；Linux SONAME 为 `libmaa-capture.so.4`，macOS install name 为 `@rpath/libmaa-capture.4.dylib`。
 - **源码与 wheel**：独立源码包重建和安装消费者 3/3，重建后的 Python 测试各 21/21。最终聚合 wheel 在三平台 Python 3.12 和 3.x 上安装验证 6/6，每次 21/21。
 
-**覆盖边界：** 本次 [CI 工作流](../.github/workflows/build.yml) 未启用 `MWS_BUILD_PIPEWIRE_TESTS`。Linux 的 6/6 仅为常规回归，未运行 5 个隔离状态入口和 `pipewire_protocol`。第 5 节的 22 个协议场景及各轮重复结果均来自本地 WSL；远端通过不代表正式 SDK 已提供 PipeWire，也不证明 macOS 实际桌面取帧或 TCC 授权可用。
+**首次构建的覆盖边界：** [1d0b6fdf 当时的工作流](https://github.com/AbyssRei/maa-capture/blob/1d0b6fdfd58195e025a76acbf89bafbd08266509/.github/workflows/build.yml) 未启用 `MWS_BUILD_PIPEWIRE_TESTS`。Linux 的 6/6 仅为常规回归，未运行 5 个隔离状态入口和 `pipewire_protocol`。第 5 节的协议场景及各轮重复结果均来自本地 WSL。
+
+### 远端首次运行隔离 PipeWire 回归
+
+`main` 推送 [a54b54aa](https://github.com/AbyssRei/maa-capture/commit/a54b54aa039c2d0af512807c2af21dd6d8ee9fed) 后，[GitHub Actions #50458526820](https://github.com/AbyssRei/maa-capture/actions/runs/50458526820) 首次运行成功，无重试：14 项成功、0 项失败，`release` 和 `publish-pypi` 按分支规则跳过，未发布。
+
+新增的 [pipewire-regression](https://github.com/AbyssRei/maa-capture/actions/runs/50458526820/job/155692491018) 在 Ubuntu 26.04 x64 上耗时 1 分 19 秒，安装 PipeWire `1.6.2-1ubuntu1.3` 和 WirePlumber `0.5.13-1ubuntu1.1`。使用 Ninja Release，`MWS_BUILD_PIPEWIRE_TESTS=ON`，`MWS_ENABLE_PIPEWIRE=OFF`、`MWS_ENABLE_WLR=OFF`，只构建隔离库、生产者和状态测试。复跑步骤见[构建说明](BUILDING.md#pipewire-ci-与失败诊断)。
+
+| 检查 | 远端结果 |
+| --- | --- |
+| CI 离线控制回归 | 12/12，通过 JUnit、场景名单及诊断收集检查 |
+| 确定性状态 CTest | 5/5，覆盖状态转换、取消、到期、格式变化和 SPA Choice |
+| 真实协议 CTest | `pipewire_protocol` 1/1，耗时 47.63 秒；该入口内 22/22 个独立场景完成，日志末尾为 `All PipeWire protocol scenarios passed` |
+| 三平台常规 Release CTest | Windows x64 FramePool ON 9/9、OFF 8/8；Linux x64 和 macOS ARM64 各 6/6 |
+| 候选产物 | 独立源码包重建及安装消费者 3/3，重建后 Windows 9/9、Linux 和 macOS 各 6/6；最终 wheel 在三平台 Python 3.12 和 3.x 上安装验证 6/6 |
+
+本地 WSL（PipeWire 1.4.11、WirePlumber 0.5.10）在推送前复跑同一套隔离检查：离线 12/12、状态 5/5、协议 22/22（49.12 秒）。两个版本均通过合成节点的真实 MemFd 协议回归，不代表正式 SDK 已启用 PipeWire，也不替代真实 Portal、DMA-BUF 或桌面授权验收。远端任务成功，未触发失败制品上传；本地故障注入只验证了诊断收集。
 
 ## 7. 未完成项与交接
 
@@ -128,4 +144,4 @@ python3 -B scripts/generate-ffi.py --check
 - **R08 → 跨版本复验**：真实色彩范围重协商、生产者不二次提交缓冲参数各 3/3 正常；接收端均重新收到 4 次 `add_buffer`。仅改色彩并停供时 3/3 拒绝旧缓存，恢复后取得新帧。独立队列注入中强制保留旧标签，9/9 帧被拒，重新注册后 3/3 恢复。未在 1.4.11 真实会话复现持续丢帧，不能据此移除代次保护。
 - **R10 → 独立颜色验证**：既有 YUY2 转换对 `[16,128,235,128]` 输出灰度 16 和 235；若明确按有限范围扩到全范围，预期为 0 和 255。仅做了转换函数实验，未验证真实 YUY2 流、BT.709 等颜色模型。本批识别格式变化，不修正颜色转换系数。
 - **第 3 批 D01**：当前有限回放是隔离验证条件。严格默认超时、显式缓存许可及正式 SDK 能力恢复须另行实施和验收。
-- **其他未验证项**：真实 Wayland 桌面及 Portal 撤权、compositor 停止共享、DMA-BUF、旧会话迟到回调的完整竞争矩阵、真实握手中断连、其他 PipeWire 版本、macOS 交互桌面与 TCC、正式发布资产安装。第 6 节的候选产物验证不替代这些检查。参见[实机清单](NATIVE_ACCEPTANCE_CHECKLIST.md)。
+- **其他未验证项**：真实 Wayland 桌面及 Portal 撤权、compositor 停止共享、DMA-BUF、旧会话迟到回调的完整竞争矩阵、真实握手中断连、1.4.11 和 1.6.2 之外的 PipeWire 版本、macOS 交互桌面与 TCC、正式发布资产安装。第 6 节的候选产物验证不替代这些检查。参见[实机清单](NATIVE_ACCEPTANCE_CHECKLIST.md)。
