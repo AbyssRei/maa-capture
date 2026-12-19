@@ -45,6 +45,11 @@ private:
     bool release_unit(ScreencapBase& unit, uint32_t stage, bool has_primary) noexcept;
     bool stop_selected(uint32_t stage, bool has_primary) noexcept;
     const CaptureOptions options_;
+#if MWS_PIPEWIRE_AVAILABLE
+    // Bound at creation, independently of selected_ and any native session.
+    std::shared_ptr<class PipeWireScreencap> portal_;
+    void discard_portal(uint32_t stage, bool has_primary) noexcept;
+#endif
     std::map<std::string, std::shared_ptr<ScreencapBase>> units_;
     std::shared_ptr<ScreencapBase> selected_;
     std::optional<CaptureFrame> pending_frame_;

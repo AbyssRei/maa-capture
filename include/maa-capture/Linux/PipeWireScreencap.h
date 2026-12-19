@@ -9,7 +9,7 @@
 //
 // 两种连接模式：
 //   1. Portal FD：外部（如 xdg-desktop-portal 的 ScreenCast 会话 / KWin 路径）
-//      交出 PipeWire fd 与流节点 id
+//      创建时借用 PipeWire fd，库只持有并移交专用副本；原件由调用方关闭
 //   2. 会话 daemon：不给 fd，连接当前会话的 PipeWire daemon 并附加到指定节点
 //      （如 gamescope 的 Video/Source 节点）
 //
@@ -72,6 +72,9 @@ public:
     std::optional<Image> capture_image() override;
 
     void inactive() override;
+    bool release_resources() override;
+    bool check_authorization(MaaWSError& error) const;
+    bool discard_authorization(uint32_t stage, MaaWSError& error) noexcept;
     bool validate_pending_frame(const CaptureFrame& frame) override;
 
 private:
@@ -116,9 +119,22 @@ private:
     static void tag_buffer(void* data, struct pw_buffer* buffer);
 
     /* PipeWire state */
-    int pipewire_fd_ = -1;
-    const bool portal_source_;
-    bool portal_consumed_ = false;
+    bool end_session();
+    class Authorization {
+    public:
+        explicit Authorization(int borrowed);
+        ~Authorization() { discard(); }
+        Authorization(const Authorization&) = delete;
+        Authorization& operator=(const Authorization&) = delete;
+        bool daemon() const { return state_ == State::Daemon; }
+        bool ready() const { return state_ == State::Ready; }
+        int transfer();
+        int discard() noexcept;
+    private:
+        enum class State { Daemon, Ready, Consumed, Released } state_ = State::Daemon;
+        int fd_ = -1;
+    } authorization_;
+    int rollback_close_error_ = 0; // Report separately from the primary init failure.
     uint32_t pipewire_node_id_ = 0;
 
     /* ---- Internal state ---- */

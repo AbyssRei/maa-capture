@@ -6,6 +6,9 @@
 #include <cstring>
 #include <string>
 
+#include <fcntl.h>
+#include <system_error>
+#include <utility>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <unistd.h>
@@ -294,10 +297,33 @@ static const struct spa_pod* make_video_format_pod(struct spa_pod_builder& b, bo
 // Lifecycle
 // ===========================================================================
 
+PipeWireScreencap::Authorization::Authorization(int borrowed)
+{
+    if (borrowed == -1) return;
+    do {
+        fd_ = ::fcntl(borrowed, F_DUPFD_CLOEXEC, 3);
+    } while (fd_ < 0 && errno == EINTR);
+    if (fd_ < 0) throw std::system_error(errno, std::generic_category(), "Duplicate PipeWire FD");
+    state_ = State::Ready;
+}
+
+int PipeWireScreencap::Authorization::transfer()
+{
+    state_ = State::Consumed;
+    return std::exchange(fd_, -1);
+}
+
+int PipeWireScreencap::Authorization::discard() noexcept
+{
+    if (!ready()) return 0;
+    state_ = State::Released;
+    // Never retry close on Linux: the number may already have been reused.
+    return ::close(std::exchange(fd_, -1)) == 0 ? 0 : errno;
+}
+
 PipeWireScreencap::PipeWireScreencap(CaptureTarget target)
     : TargetScreencapBase(target, MAA_WS_METHOD_PIPEWIRE, true)
-    , pipewire_fd_(target.pipewire_fd)
-    , portal_source_(target.pipewire_fd >= 0)
+    , authorization_(target.pipewire_fd)
     , pipewire_node_id_(target.node_id)
 {
     // PipeWire global init is safe to call multiple times (uses an internal refcount).
@@ -356,7 +382,13 @@ bool PipeWireScreencap::init()
         return true;
     }
 
-    // Clean up any stale state from a previous failed session
+    if (!check_authorization(error_)) return false;
+    // Direct backend callers have no Manager guard. A failed attempt ends the
+    // grant even before transfer; discard() is a no-op once PipeWire owns it.
+    OnScopeLeave([&] {
+        if (authorization_.ready()) rollback_close_error_ = authorization_.discard();
+    });
+    // Clear native state only; the first attempt still needs its owned FD.
     close_internal();
 
     if (!pw_init() || !pw_create_stream() || !pw_connect_stream(pipewire_node_id_)) {
@@ -379,11 +411,43 @@ bool PipeWireScreencap::init()
     return false;
 }
 
-void PipeWireScreencap::close()
+bool PipeWireScreencap::check_authorization(MaaWSError& error) const
+{
+    if (authorization_.daemon() || authorization_.ready()) return true;
+    error = capture_error(MAA_WS_INVALID_STATE, MAA_WS_STAGE_CONNECT,
+                          "Portal authorization ended; create a new Manager with a new FD", method_);
+    return false;
+}
+
+bool PipeWireScreencap::discard_authorization(uint32_t stage, MaaWSError& error) noexcept
+{
+    // A failed close during init must reach Manager rollback without retrying
+    // the descriptor or replacing the original connection error during init.
+    if (rollback_close_error_) stage = MAA_WS_STAGE_CONNECT;
+    const int err = rollback_close_error_ ? std::exchange(rollback_close_error_, 0) : authorization_.discard();
+    if (!err) return true;
+    error = capture_error(MAA_WS_INTERNAL_ERROR, stage, "Cannot close PipeWire FD", method_, err, "errno");
+    return false;
+}
+
+bool PipeWireScreencap::end_session()
 {
     std::lock_guard guard(capture_mutex_);
+    const bool released = discard_authorization(MAA_WS_STAGE_CAPTURE, error_);
     close_internal();
     invalidate_session();
+    return released;
+}
+
+void PipeWireScreencap::close()
+{
+    end_session();
+}
+
+bool PipeWireScreencap::release_resources()
+{
+    if (!authorization_.daemon()) return end_session();
+    return ScreencapBase::release_resources();
 }
 
 bool PipeWireScreencap::connected() const
@@ -393,6 +457,11 @@ bool PipeWireScreencap::connected() const
 
 void PipeWireScreencap::inactive()
 {
+    // A one-shot connection cannot be resumed, even after a failed first frame.
+    if (!authorization_.daemon()) {
+        close();
+        return;
+    }
     if (!pw_stream_ || !pw_thread_loop_) {
         return;
     }
@@ -516,42 +585,31 @@ PipeWireScreencap::Wait PipeWireScreencap::wait_locked(bool negotiating)
 
 bool PipeWireScreencap::pw_init()
 {
+    const auto failed = [&](const char* message, int err) {
+        error_ = capture_error(MAA_WS_CAPTURE_FAILED, MAA_WS_STAGE_CONNECT, message,
+                               method_, err, err ? "errno" : "");
+        LogError << message;
+        return false; // init() owns partial native cleanup.
+    };
+    errno = 0;
     pw_thread_loop_ = pw_thread_loop_new("maa-capture", nullptr);
-    if (!pw_thread_loop_) {
-        LogError << "Failed to create PipeWire thread loop";
-        return false;
-    }
+    if (!pw_thread_loop_) return failed("Failed to create PipeWire thread loop", errno);
 
     struct pw_loop* loop = pw_thread_loop_get_loop(pw_thread_loop_);
-
+    errno = 0;
     pw_context_ = pw_context_new(loop, nullptr, 0);
-    if (!pw_context_) {
-        LogError << "Failed to create PipeWire context";
-        close_internal();
-        return false;
-    }
+    if (!pw_context_) return failed("Failed to create PipeWire context", errno);
 
-    if (portal_source_) {
-        if (portal_consumed_) {
-            error_ = capture_error(MAA_WS_INVALID_STATE,MAA_WS_STAGE_CONNECT,"Portal FD was consumed; create a new target with a newly authorized FD",method_);
-            return false;
-        }
-        // 通过 portal 提供的 fd 连接远端 PipeWire 实例 (KDE/KWin 路径)
-        portal_consumed_ = true;
-        const int fd = std::exchange(pipewire_fd_, -1);
-        pw_core_ = pw_context_connect_fd(pw_context_, fd, nullptr, 0);
+    errno = 0;
+    if (!authorization_.daemon()) {
+        // PipeWire consumes the duplicate even when connection setup fails.
+        pw_core_ = pw_context_connect_fd(pw_context_, authorization_.transfer(), nullptr, 0);
     }
     else {
         // 连接会话 PipeWire daemon (窗口捕获路径)
         pw_core_ = pw_context_connect(pw_context_, nullptr, 0);
     }
-    if (!pw_core_) {
-        LogError << "Failed to connect to PipeWire";
-        close_internal();
-        return false;
-    }
-
-    // A consumed portal descriptor must never turn into a daemon fallback.
+    if (!pw_core_) return failed("Failed to connect to PipeWire", errno);
 
     // Register core event listener for error detection (e.g. EPIPE on disconnect).
     static const struct pw_core_events core_events = {

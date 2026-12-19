@@ -56,7 +56,19 @@ const char* method_name(uint64_t m) {
 }
 ScreencapMgr::ScreencapMgr(CaptureOptions options) : options_(std::move(options)) {
     if (!validate_options(options_, error_)) throw std::invalid_argument(error_.message);
+#if MWS_PIPEWIRE_AVAILABLE
+    if (options_.target.type == MAA_WS_TARGET_PIPEWIRE && options_.target.pipewire_fd >= 0)
+        portal_ = std::make_shared<PipeWireScreencap>(options_.target);
+#endif
 }
+#if MWS_PIPEWIRE_AVAILABLE
+void ScreencapMgr::discard_portal(uint32_t stage, bool has_primary) noexcept {
+    if (!portal_) return;
+    MaaWSError cleanup {};
+    if (!portal_->discard_authorization(stage, cleanup))
+        record_cleanup_failure(cleanup, has_primary, "release");
+}
+#endif
 ScreencapMgr::~ScreencapMgr() { try { inactive(); } catch (...) {} }
 // PipeWire may renegotiate or lose its source while a candidate is being
 // copied or unbound. Recheck the backend token at the commit point.
@@ -190,7 +202,7 @@ void ScreencapMgr::build_builtin_units() {
     add(Method_ScreenCaptureKit, [&] { return std::make_shared<ScreenCaptureKitScreencap>(t); });
 #else
 #if MWS_PIPEWIRE_AVAILABLE
-    add(Method_PipeWire, [&] { return std::make_shared<PipeWireScreencap>(t); });
+    add(Method_PipeWire, [&] { return portal_ ? portal_ : std::make_shared<PipeWireScreencap>(t); });
 #endif
 #if MWS_WLR_AVAILABLE
     if ((enabled & Method_Wlr) && !units_.contains("Wlr")) {
@@ -241,6 +253,15 @@ struct ScreencapMgr::CandidateAttempt {
 
 bool ScreencapMgr::connect() {
     if (cleanup_failed_) return fail(capture_error(MAA_WS_INVALID_STATE, MAA_WS_STAGE_CONNECT, "Provider cleanup failed; destroy and recreate the Manager"));
+#if MWS_PIPEWIRE_AVAILABLE
+    if (portal_ && !portal_->check_authorization(error_)) {
+        stop_selected(MAA_WS_STAGE_CONNECT, true);
+        return false;
+    }
+    // Covers interruption and exceptions before a CandidateAttempt even exists.
+    // After transfer there is no descriptor left for this guard to close.
+    OnScopeLeave([&] { discard_portal(MAA_WS_STAGE_CONNECT, true); });
+#endif
     auto operation = begin_operation(MAA_WS_STAGE_CONNECT); OperationGuard operation_guard {*this};
     const bool interrupted = !operation->check(error_);
     if (!stop_selected(MAA_WS_STAGE_CONNECT, interrupted) || interrupted || !operation->check(error_)) return false;
@@ -384,5 +405,8 @@ std::optional<CaptureFrame> ScreencapMgr::screencap() {
 }
 void ScreencapMgr::inactive() {
     stop_selected(MAA_WS_STAGE_CAPTURE, false);
+#if MWS_PIPEWIRE_AVAILABLE
+    discard_portal(MAA_WS_STAGE_CAPTURE, cleanup_failed_);
+#endif
 }
 }

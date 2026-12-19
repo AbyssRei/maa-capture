@@ -24,20 +24,25 @@ cmake --build build-pw --parallel
 ctest --test-dir build-pw -L pipewire --output-on-failure
 ```
 
-`-L pipewire` 运行 5 个确定性状态入口和 1 个真实协议入口。用 `ctest --test-dir build-pw -V` 查看全部测试、临时目录和交付记录。不要禁用 Python 断言。
+`-L pipewire` 运行 13 个确定性入口（5 个状态测试、8 个 FD 测试）和 1 个真实协议入口。用 `ctest --test-dir build-pw -V` 查看全部测试、临时目录和交付记录。不要禁用 Python 断言。
 
 - `pipewire_state`：格式失效、缓存像素隔离及解绑后复验。
 - `pipewire_commit_cancel`、`pipewire_commit_deadline`：最终复验期间取消或超期，要求停用一次且可重连。
 - `pipewire_commit_format`、`pipewire_commit_choice`：SPA 色彩参数、modifier 及固定值与候选值的区分。
+- `pipewire_fd_inactive`、`pipewire_fd_close`：直接调用 C++ 后端，检查未移交副本立即失效、同号复用及重复关闭。
+- `pipewire_fd_reuse`、`pipewire_fd_error`：仅在独立测试程序中模拟接管函数关闭副本、立即复用同号 FD 并返回 `ECONNREFUSED`，检查回滚、再次连接拒绝和原生错误字段。此注入不影响真实协议入口。
+- `pipewire_fd_*failure`：在直接 C++ 后端与 C ABI Manager 两条路径分别注入线程循环创建失败（`EMFILE`）和上下文创建失败（`ENOMEM`）。检查 FD 移交前的回滚、同号复用保护、连接阶段原生错误和禁止重试。
 - `pipewire_protocol`：独立 D-Bus、每场景私有 PipeWire 和 WirePlumber、合成 MemFd 视频节点与真实 Manager C 接口。测试完成后关闭私有进程，保留日志。
+
+隔离库的 FD 路径：`pipewire_fd = -1` 明确选择普通 daemon；非负 FD 只在创建 Manager 期间借用，库使用 `F_DUPFD_CLOEXEC` 复制。原件始终由调用方关闭，建议创建返回后尽快关闭；副本与原件共享底层连接，不得并行操作。未连接即停用或销毁会放弃副本；首次连接尝试结束后授权不可复用，重新连接须使用新授权和新 Manager。7 个 `fd-*` 场景以私有 socket 验证复制失败、未连接销毁和停用、移交前后回滚、原件保留及数字复用；移交后超时使用不应答的 socket 对，不依赖路由策略。不代表真实 Portal 授权或服务端节点清理已验收。
 
 隔离库保留最多三次连续超时回放，不代表正式 SDK 的默认策略。基线、逐像素负例、重协商实验与后续验收边界见[第 1 批验证记录](BATCH_1_PIPEWIRE_VALIDATION.md)。
 
 ### PipeWire CI 与失败诊断
 
-[主工作流](../.github/workflows/build.yml)中的 `pipewire-regression` 在 `ubuntu-26.04` 独立 runner 上与三平台构建并行，限时 15 分钟。只构建隔离库、状态测试与生产者，不安装到 SDK，不参与制品聚合。该任务失败会阻止 Release 和 PyPI，不阻塞其他构建及 wheel 验证，不在 macOS 自动重试范围内。
+[主工作流](../.github/workflows/build.yml)中的 `pipewire-regression` 在 `ubuntu-26.04` 独立 runner 上与三平台构建并行，限时 15 分钟。只构建隔离库、状态测试、FD 所有权测试与生产者，不安装到 SDK，不参与制品聚合。该任务失败会阻止 Release 和 PyPI，不阻塞其他构建及 wheel 验证，不在 macOS 自动重试范围内。
 
-[验收脚本](../scripts/pipewire-ci.py)核对 CTest 名单、两份 JUnit 和 22 个场景的完成名单；缺项、重复、额外项目或跳过均不能通过。验收名单与执行器有意独立维护：`--list-scenarios` 只枚举，不加载原生库或启动媒体实例；新增场景须同步更新双方。先核对原始 JUnit 中的全部用例和汇总，再逐项确认执行状态，不能过滤失败项后再比较。CTest 汇总必须包含与用例数一致的 `tests` 和值为零的 `failures`、`disabled`、`skipped`；`errors` 可省略，出现时必须为零。每个场景独立进程组，使用短路径私有 socket；通过进程身份、策略元数据和活动链接核实连接。测试库专用计数器记录原生等待、格式变化和断连，正式库不导出这些符号。单场景上限 35 秒，协议入口上限 180 秒；不在取图仍运行时销毁 Manager。
+[验收脚本](../scripts/pipewire-ci.py)核对 CTest 名单、两份 JUnit 和 29 个场景的完成名单；缺项、重复、额外项目或跳过均不能通过。验收名单与执行器有意独立维护：`--list-scenarios` 只枚举，不加载原生库或启动媒体实例；新增场景须同步更新双方。先核对原始 JUnit 中的全部用例和汇总，再逐项确认执行状态，不能过滤失败项后再比较。CTest 汇总必须包含与用例数一致的 `tests` 和值为零的 `failures`、`disabled`、`skipped`；`errors` 可省略，出现时必须为零。每个场景独立进程组，使用短路径私有 socket；通过进程身份、策略元数据和活动链接核实连接。测试库专用计数器记录原生等待、格式变化和断连，正式库不导出这些符号。单场景上限 35 秒，协议入口上限 180 秒；不在取图仍运行时销毁 Manager。
 
 本地复跑 CI 的检查步骤时使用新目录，先完成上面的配置和构建。以下命令从仓库根目录执行：
 

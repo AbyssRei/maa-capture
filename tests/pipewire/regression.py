@@ -92,7 +92,7 @@ class Scenario:
         (self.directory / "graph.json").write_text(json.dumps(summary, indent=2))
         return graph
 
-    def setup(self, fresh=False, age=0, timeout=0, wrong_order=False):
+    def setup(self, fresh=False, age=0, timeout=0, wrong_order=False, fd_case=None):
         self.daemon = self.start("pipewire", ["pipewire"])
         wait_until(lambda: self.alive(self.daemon) and (self.directory / "pipewire-0").is_socket(),
                    "private PipeWire socket")
@@ -125,10 +125,17 @@ class Scenario:
         options.policy.flags = POLICY_DIAGNOSTICS | (POLICY_FRESH_ONLY if fresh else 0)
         options.policy.max_sample_age_ns = age
         options.policy.capture_timeout_ns = timeout
+        if fd_case:
+            self.fd_options = options
+            self.fd_case = fd_case
+            return
         error = _new(F.MaaWSError)
         self.manager = lib.MaaWSManagerCreate(C.byref(options), C.byref(error))
         assert self.manager, (error.code, error.message)
         assert lib.MaaWSManagerConnect(self.manager), self.error()
+        self.verify_link()
+
+    def verify_link(self):
         def active_link():
             self.alive(self.policy)
             self.alive(self.producer)
@@ -395,6 +402,109 @@ def wrong_channels(s):
     raise AssertionError("reversed BGRA channels escaped the pixel check")
 
 
+def fd_ownership(s):
+    # Real connected sockets, not desktop Portal grants. Never let a fallback
+    # to the default daemon satisfy a successful FD capture.
+    import errno
+    import resource
+    import socket
+
+    def identity(fd):
+        try:
+            return os.fstat(fd).st_ino
+        except OSError as exc:
+            if exc.errno != errno.EBADF:
+                raise
+            return None
+
+    def copies(token):
+        return {int(fd) for fd in os.listdir('/proc/self/fd') if identity(int(fd)) == token}
+
+    def create():
+        error = _new(F.MaaWSError)
+        s.manager = lib.MaaWSManagerCreate(C.byref(options), C.byref(error))
+        return error
+
+    def destroy():
+        lib.MaaWSManagerDestroy(s.manager)
+        s.manager = None
+
+    def exhausted():
+        assert not lib.MaaWSManagerConnect(s.manager) and s.error()[0] == 2, s.error()
+
+    case, options = s.fd_case, s.fd_options
+    # A silent peer gives a deterministic post-transfer timeout. A missing
+    # node on a real daemon can be rerouted by the session manager instead.
+    pair = socket.socketpair() if case == 'timeout' else (socket.socket(socket.AF_UNIX), socket.socket(socket.AF_UNIX))
+    with pair[0] as original, pair[1] as other:
+        if case != 'timeout':
+            original.connect(str(s.directory / 'pipewire-0'))
+        fd = options.target.pipewire_fd = original.fileno()
+        token = identity(fd)
+        assert token and copies(token) == {fd}
+        if case == 'errors':
+            soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+            try:
+                # Keep the F_DUPFD_CLOEXEC lower bound (3) legal but occupied.
+                assert identity(3) is not None
+                resource.setrlimit(resource.RLIMIT_NOFILE, (4, hard))
+                error = create()
+            finally:
+                resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
+            assert not s.manager and error.native_code == errno.EMFILE and error.stage == 1
+            assert copies(token) == {fd}
+            original.close()
+            error = create()
+            assert not s.manager and (error.code, error.stage, error.native_code) == (1, 1, errno.EBADF)
+            assert error.method == METHOD_PIPEWIRE and error.native_domain == b'errno'
+            return
+        if case == 'rollback':
+            options.policy.connect_timeout_ns = 1  # expires before candidate preparation
+        if case == 'timeout':
+            options.policy.connect_timeout_ns = 250_000_000
+        error = create()
+        assert s.manager, (error.code, error.message)
+        owned = copies(token) - {fd}
+        assert len(owned) == 1 and identity(fd) == token, (case, owned)
+        duplicate, = owned
+        assert not os.get_inheritable(duplicate)
+        if case == 'destroy':
+            destroy()
+        elif case == 'inactive':
+            lib.MaaWSManagerInactive(s.manager)
+            assert copies(token) == {fd}
+            lib.MaaWSManagerInactive(s.manager)
+            exhausted()
+            destroy()
+        elif case in ('rollback', 'timeout'):
+            assert not lib.MaaWSManagerConnect(s.manager), case
+            assert s.error()[0] == DEADLINE_EXCEEDED, s.error()
+            if case == 'timeout':
+                assert other.recv(1, socket.MSG_DONTWAIT), 'PipeWire never used the duplicate'
+            assert copies(token) == {fd}
+            exhausted()
+            destroy()
+        else:
+            os.environ['PIPEWIRE_REMOTE'] = 'no-fallback-daemon'
+            if case == 'reuse':
+                original.close()
+                os.dup2(other.fileno(), fd)
+            try:
+                assert lib.MaaWSManagerConnect(s.manager), s.error()
+                s.verify_link()
+                success(s.capture())
+                lib.MaaWSManagerInactive(s.manager)
+                exhausted()
+                destroy()
+                if case == 'reuse':
+                    assert identity(fd) == identity(other.fileno()) and not copies(token)
+                    return
+            finally:
+                if case == 'reuse' and identity(fd) == identity(other.fileno()):
+                    os.close(fd)
+        assert copies(token) == {fd}
+
+
 def scenarios():
     for mode, kwargs in (("normal", {}), ("fresh", {"fresh": True}),
                          ("age", {"age": 4_000_000_000}), ("short", {"age": 1_000_000_000})):
@@ -408,6 +518,8 @@ def scenarios():
     yield "deadline", interruption, (False,), {"timeout": 200_000_000}
     yield "cancel", interruption, (True,), {}
     yield "consecutive", consecutive, (), {}
+    for case in ('errors', 'destroy', 'inactive', 'rollback', 'timeout', 'keep', 'reuse'):
+        yield 'fd-' + case, fd_ownership, (), {'fd_case': case}
 
 
 def supervise(name, directory):
@@ -496,7 +608,7 @@ else:
         report.mkdir(parents=True, exist_ok=True)
         (report / "runtime.txt").write_text(str(root))
     print("Protocol logs:", root, flush=True)
-    assert len(cases) == 22, "unexpected protocol scenario count"
+    assert len(cases) == 29, "unexpected protocol scenario count"
     for name in cases:
         if os.environ.get("MWS_PW_REPORT"):
             (report / "current.txt").write_text(name)

@@ -225,7 +225,7 @@ jobs:
             -DMWS_ENABLE_PIPEWIRE=OFF -DMWS_ENABLE_WLR=OFF -DMWS_BUILD_SAMPLES=OFF \
             2>&1 | python3 -BI scripts/pipewire-ci.py log configure.log
           cmake --build build-pipewire --parallel 4 --target \
-            maa_pipewire_isolated maa_pipewire_producer maa_pipewire_state \
+            maa_pipewire_isolated maa_pipewire_producer maa_pipewire_state maa_pipewire_fd \
             2>&1 | python3 -BI scripts/pipewire-ci.py log build.log
           python3 -I scripts/pipewire-ci.py inventory build-pipewire
       - name: Check deterministic PipeWire state transitions

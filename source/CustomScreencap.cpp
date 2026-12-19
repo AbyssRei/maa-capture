@@ -5,6 +5,10 @@
 #include <limits>
 #include <memory>
 #include <type_traits>
+#if MWS_PIPEWIRE_AVAILABLE
+#include <cerrno>
+#include <system_error>
+#endif
 #ifndef MWS_VERSION
 #define MWS_VERSION "unknown"
 #endif
@@ -164,6 +168,16 @@ MaaWSManagerHandle MaaWSManagerCreate(const MaaWSCaptureOptions* options, MaaWSE
         auto h = std::make_unique<ManagerHandleImpl>(o);
         report(error, capture_error(MAA_WS_OK, 0, ""));
         return h.release();
+#if MWS_PIPEWIRE_AVAILABLE
+    } catch (const std::system_error& ex) {
+        const auto ec = ex.code();
+        if (options->target.type == MAA_WS_TARGET_PIPEWIRE && options->target.pipewire_fd >= 0 &&
+            ec.category() == std::generic_category()) {
+            report(error, capture_error(ec.value() == EBADF ? MAA_WS_INVALID_ARGUMENT : MAA_WS_INTERNAL_ERROR,
+                                        MAA_WS_STAGE_CREATE, "Cannot duplicate PipeWire FD", Method_PipeWire, ec.value(), "errno"));
+        } else report(error, internal(MAA_WS_STAGE_CREATE));
+        return nullptr;
+#endif
     } catch (...) { report(error, internal(MAA_WS_STAGE_CREATE)); return nullptr; }
 }
 void MaaWSManagerDestroy(MaaWSManagerHandle h) { try { delete static_cast<ManagerHandleImpl*>(h); } catch (...) {} }
