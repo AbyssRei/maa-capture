@@ -24,7 +24,7 @@ classifiers = [
 ]
 
 [project.optional-dependencies]
-numpy = ["numpy>=2.5,<3"]
+numpy = ["numpy>=2.5.5,<3"]
 
 [project.urls]
 Homepage = "https://github.com/AbyssRei/maa-capture"
