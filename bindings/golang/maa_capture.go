@@ -103,6 +103,7 @@ func ProviderFrame(key string, data []byte, width, height, channels uint32, step
 
 type Manager struct {
 	api            map[string]*syscall.LazyProc
+	features       uint64
 	handle         uintptr
 	scope          uint32
 	release        []func()
@@ -244,7 +245,7 @@ func NewManager(options CaptureOptions) (*Manager, error) {
 	if err := validatePolicy(options.Policy, features); err != nil {
 		return nil, err
 	}
-	m := &Manager{api: api, scope: options.Target.Scope}
+	m := &Manager{api: api, features: features, scope: options.Target.Scope}
 	p := options.Policy
 	native := MaaWSCaptureOptions{
 		Struct_size: uint32(unsafe.Sizeof(MaaWSCaptureOptions{})), Target: options.Target, Methods: options.Methods,
@@ -276,6 +277,13 @@ func (m *Manager) LastError() MaaWSError {
 	m.call("MaaWSManagerGetLastError", m.require(), uintptr(unsafe.Pointer(&e)))
 	return e
 }
+func protectedContentStatus(features uint64, status uint32) uint32 {
+	if features&FeatureProtectedContent == 0 || status > ProtectedContentMasked {
+		return ProtectedContentUnknown
+	}
+	return status
+}
+
 func (m *Manager) Screencap() (*CaptureFrame, error) {
 	h := m.require()
 	m.resetCallbackErrors()
@@ -297,9 +305,7 @@ func (m *Manager) Screencap() (*CaptureFrame, error) {
 	if m.api["MaaWSFrameGetSampleInfo"] != nil && m.call("MaaWSFrameGetSampleInfo", f, uintptr(unsafe.Pointer(&sample)))&0xff == 0 {
 		return nil, errors.New("invalid sample metadata")
 	}
-	if sample.Protected_content_status > ProtectedContentMasked {
-		sample.Protected_content_status = ProtectedContentUnknown
-	}
+	sample.Protected_content_status = protectedContentStatus(m.features, sample.Protected_content_status)
 	return &CaptureFrame{pixels, i.Width, i.Height, i.Channels, i.Step, info, sample}, nil
 }
 func (m *Manager) Inactive() {

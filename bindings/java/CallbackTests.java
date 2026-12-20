@@ -68,6 +68,7 @@ public class CallbackTests {
         check(m.connect(), "connect after GC");
         var result = m.screencap();
         check(result != null && result.data()[0] == 10, "capture result");
+        check(result.sample().protected_content_status == 0, "custom protection unknown");
         m.close(); m.close();
         check(stopped.get() == 1, "close inactive once");
         check(result.data()[0] == 10, "copied frame survives close");

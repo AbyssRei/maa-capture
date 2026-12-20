@@ -178,6 +178,7 @@ std::optional<CaptureFrame> TargetScreencapBase::screencap() {
     }
     // Forget metadata from earlier attempts even if a backend does not report it.
     native_sampled_at_ns_ = 0;
+    protected_content_status_ = MAA_WS_PROTECTED_CONTENT_UNKNOWN;
     // Keep the library clock independent of the optional native sample time.
     const auto sampled_at_ns = capture_clock_ns();
     auto image = capture_image();
@@ -219,7 +220,8 @@ std::optional<CaptureFrame> TargetScreencapBase::screencap() {
     source_.timestamp_ns = sampled_at_ns;
     CaptureFrame frame { std::move(*image), source_ };
     frame.sample = {sizeof(MaaWSFrameSampleInfo), MAA_WS_SAMPLE_NEW, ++next_sample_, source_.timestamp_ns, 0, capture_session_,
-                    native_sampled_at_ns_, native_sampled_at_ns_ ? MAA_WS_NATIVE_CLOCK_WINDOWS_QPC : MAA_WS_NATIVE_CLOCK_UNKNOWN, 0};
+                    native_sampled_at_ns_, native_sampled_at_ns_ ? MAA_WS_NATIVE_CLOCK_WINDOWS_QPC : MAA_WS_NATIVE_CLOCK_UNKNOWN, 0,
+                    protected_content_status_, 0};
     if (operation_ && !operation_->accepts(frame,error_)) return {};
     // A stream can renegotiate after capture_image releases its loop lock.
     // Check after any copy, even when no replay cache was requested.

@@ -14,6 +14,7 @@ try{
     assert(manager.connect());
     const first=manager.screencap();assert.deepEqual(first.image.data,Buffer.from([10,20,30]));assert.equal(first.source.source_key,'test');
     assert.equal(Number(first.sample.sample_id),0);assert.equal(Number(first.sample.sampled_at_ns),0);assert.equal(Number(first.sample.native_sampled_at_ns),0);assert.equal(first.sample.native_clock,0);assert.equal(first.sample.reserved,0);
+    assert.equal(first.sample.protected_content_status,0);assert.equal(first.sample.reserved2,0);
     manager.inactive();manager.inactive();assert.equal(stopped,1);
 }finally{manager.close();manager.close();}
 

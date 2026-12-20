@@ -149,6 +149,8 @@ public sealed class Manager:IDisposable {
             var bytes=new byte[checked((int)i.data_size)];Marshal.Copy(i.data,bytes,0,bytes.Length);
             var sample=Abi.New<MaaWSFrameSampleInfo>();
             if((features&8)!=0&&Native.MaaWSFrameGetSampleInfo(f,ref sample)==0)throw new InvalidOperationException("Invalid sample metadata");
+            sample.protected_content_status=(features&(ulong)ApiFeatures.ProtectedContentStatus)!=0
+                ? (uint)sample.ProtectionStatus() : 0;
             return new(bytes,i.width,i.height,i.channels,i.step,source){Sample=sample};
         } finally {Native.MaaWSFrameDestroy(f);}
     }

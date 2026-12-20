@@ -185,6 +185,7 @@ class Scenario:
                 assert lib.MaaWSFrameGetImage(frame, C.byref(image))
                 assert lib.MaaWSFrameGetInfo(frame, C.byref(info))
                 assert lib.MaaWSFrameGetSampleInfo(frame, C.byref(sample))
+                assert sample.protected_content_status == sample.reserved2 == 0
                 assert info.method == METHOD_PIPEWIRE and image.channels == 3
                 assert info.timestamp_ns == sample.sampled_at_ns
                 assert sample.native_sampled_at_ns == sample.native_clock == 0

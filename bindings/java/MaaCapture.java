@@ -143,6 +143,8 @@ public final class MaaCapture extends NativeTypes {
                 if(api.MaaWSFrameGetImage(f,i)==0||api.MaaWSFrameGetInfo(f,source)==0)throw new IllegalStateException("Invalid native frame");
                 var sample=sized(new MaaWSFrameSampleInfo());
                 if((features&8)!=0&&api.MaaWSFrameGetSampleInfo(f,sample)==0)throw new IllegalStateException("Invalid sample metadata");
+                if ((features & FEATURE_PROTECTED_CONTENT_STATUS) == 0 || protectedContentStatus(sample) == ProtectedContentStatus.UNKNOWN)
+                    sample.protected_content_status = 0;
                 return new CaptureFrame(i.data.getByteArray(0,Math.toIntExact(i.data_size)),i.width,i.height,i.channels,i.step,source,sample);
             }finally{api.MaaWSFrameDestroy(f);}
         }
