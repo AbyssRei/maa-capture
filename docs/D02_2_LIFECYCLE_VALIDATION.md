@@ -1,6 +1,6 @@
 # D02-2：PipeWire 完整停用与会话代次（2026-12-20）
 
-基线 `b59c8976`，软件 3.0.0 / C ABI 4。本地工作树结果，不是远端 CI、发布或真实 Portal 结论。未改历史断言。迁移见 [API_MIGRATION](API_MIGRATION.md#pipewire-停用仅隔离测试库)。
+基线 `b59c8976`，软件 3.0.0 / C ABI 4。实现提交 `eb80b5b4`，远端 CI 验证提交 `35ff0235`。本地与远端结果分列，不代表发布或真实 Portal 验收。未改历史断言。迁移见 [API_MIGRATION](API_MIGRATION.md#pipewire-停用仅隔离测试库)。
 
 ## 环境与复跑
 
@@ -59,6 +59,14 @@ Windows 11 x64，MSVC 19.52.37029.0、CMake 4.4.3、Release。既有目录重建
 
 项目版本检查、FFI 生成一致性通过。C/C++、Python、Node.js、Go、Rust、Java、C# 沿用 ABI 4 停用入口及采样类型，不新增公开能力；正式库仍拒绝未实现策略。Windows Python 绑定两配置各 21/21；ON 安装消费者验证旧 ABI 3 调用方、旧配置、短采样输出均拒绝，同代正常。另从 `07f9222e` 构建 ABI 3 Release OFF，Python 拒绝旧 DLL。
 
+## 远端 CI（2026-12-20）
+
+`main` 的 `35ff0235` 触发 GitHub Actions #50601581827。[首次运行](https://github.com/AbyssRei/maa-capture/actions/runs/50601581827/attempts/1)失败：Linux x64 已通过原生回归和 ABI 切换检查，但在 [Binding syntax and type checks](https://github.com/AbyssRei/maa-capture/actions/runs/50601581827/job/156137529071) 获取 JNA 的 Maven 元数据时收到 `Your ip has exceeded rate limits`。Windows x64、macOS ARM64 和 PipeWire 专项均已通过；Windows 的六语言 ABI 4 绑定拒绝冻结 ABI 3 DLL 步骤成功。
+
+[首次运行的 PipeWire 专项](https://github.com/AbyssRei/maa-capture/actions/runs/50601581827/job/156137528935)使用 PipeWire 1.6.2，确定性状态 28/28，协议入口 1/1（71.10 秒），原场景 68/68、生命周期 4/4。日志：`session 1 -> 2 fd/tasks (27, 3) -> (5, 1)`、`All PipeWire protocol scenarios passed`。远端只执行一轮，不与本地 1.4.11 的重复次数合并。
+
+同一提交仅重跑失败任务及其下游，[第 2 次运行](https://github.com/AbyssRei/maa-capture/actions/runs/50601581827/attempts/2)最终 **14 项成功、0 项失败、2 项跳过**（含沿用的首轮成功项）。Linux 绑定检查、SDK 打包及安装消费通过；Python 绑定、三平台独立源码重建（3/3）和最终 wheel 安装验证（Python 3.12、3.x，6/6）均通过。`release` 和 `publish-pypi` 按分支规则跳过，未发布。
+
 ## 未验证与交接
 
-本轮未跑其余五语言运行时错代矩阵（当前 PATH 未找到 Node/Go，现成 Java 类和 JNA 也不齐），未跑 Debug、远端 CI、PipeWire 1.6.2、真实 Wayland/Portal 授权撤销、DMA-BUF、Wlr、macOS 原生和 Windows FramePool OFF 的桌面恢复。私有 socket 不等同 Portal。未单独强制 Core 同步超时、未穷举旧回调竞争；断开故障注入不等同真实服务端故障。未开启正式 SDK 的 PipeWire。隔离库的有限回放仍保留，D01 须先确认默认行为变化。
+本地仅复跑 Python 运行时错代拒绝，完整六语言结果来自远端 Windows。未跑 Debug、真实 Wayland/Portal 授权撤销、DMA-BUF、Wlr、macOS 交互桌面和 Windows FramePool OFF 的桌面恢复。私有 socket 不等同 Portal。未单独强制 Core 同步超时、未穷举旧回调竞争；断开故障注入不等同真实服务端故障。未开启正式 SDK 的 PipeWire。隔离库的有限回放仍保留，D01 须先确认默认行为变化。
