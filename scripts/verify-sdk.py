@@ -12,6 +12,19 @@ import tempfile
 from abi_header import ABI_HEADER, abi_version
 
 
+def verify_no_binding_mask_fixtures(sdk):
+    if not sdk.is_dir():
+        raise RuntimeError("SDK archive is missing the maa-capture root")
+    leaks = [path for path in ("tests/binding_mask", "bindings/rust/tests/binding_mask.rs")
+             if os.path.lexists(sdk / path)]
+    csharp_test = "bindings/csharp/test/TestProgram.cs"
+    # Keep the existing C# test in the SDK; only its fixture-only entry point is forbidden.
+    if (sdk / csharp_test).is_file() and b'"--mask-fixture"' in (sdk / csharp_test).read_bytes():
+        leaks.append(f"{csharp_test} (--mask-fixture)")
+    if leaks:
+        raise RuntimeError("SDK contains test-only binding mask fixtures: " + ", ".join(leaks))
+
+
 def verify_library(sdk, platform):
     manifests = list(sdk.rglob("build-manifest.json"))
     if len(manifests) != 1:
@@ -78,5 +91,6 @@ if __name__=="__main__":
         else:
             with tarfile.open(assets[0]) as archive:archive.extractall(root,filter="data")
         sdk=root/"maa-capture"
+        verify_no_binding_mask_fixtures(sdk)
         info=verify_library(sdk,a.platform)
         work=root/"consumer";work.mkdir();consume(sdk,work,info["version"].split(".")[0])

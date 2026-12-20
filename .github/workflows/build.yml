@@ -57,6 +57,8 @@ jobs:
           if ($LASTEXITCODE) { throw 'Generated ABI differs from C header' }
           python tests/test_release_assets.py
           if ($LASTEXITCODE) { throw 'Provenance regression failed' }
+          python -BI tests/test_sdk_archive.py
+          if ($LASTEXITCODE) { throw 'SDK fixture isolation regression failed' }
           python tests/test_retry_infrastructure.py
           if ($LASTEXITCODE) { throw 'Infrastructure retry regression failed' }
       - id: version
@@ -166,6 +168,11 @@ jobs:
               if ($LASTEXITCODE) { throw 'Go cgo runtime failed' }
             } finally { Pop-Location }
           } finally { $env:PATH=$savedPath; $env:LIB=$savedLib; $env:MAA_WS_LIB=$savedNative; $env:CGO_ENABLED=$savedCgo; $env:CC=$savedCC }
+      - name: Verify protected-content metadata in all six binding Managers
+        if: runner.os == 'Windows'
+        run: |
+          python -BI tests/binding_mask/run.py (Join-Path $env:RUNNER_TEMP 'binding-mask') --abi3 (Join-Path $env:RUNNER_TEMP 'abi3/sdk/bin/maa-capture.dll')
+          if ($LASTEXITCODE) { throw 'Protected-content binding matrix failed' }
       - name: Reject the frozen ABI 3 DLL in all six ABI 4 bindings
         if: runner.os == 'Windows'
         run: |
