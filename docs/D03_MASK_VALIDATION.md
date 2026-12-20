@@ -149,7 +149,7 @@ powershell.exe -NoProfile -NonInteractive -Command '[Windows.Graphics.Capture.Gr
 | 声明 8192，六语言返回 | 1 | 2 | 0 | 0 |
 | 不声明 8192，六语言返回 | 0 | 0 | 0 | 0 |
 
-最终 3 轮 × 6 种绑定 × 2 种模式，36/36 进程、144/144 个样本 ID/状态组合通过。另在两个独立临时源码副本中将各绑定交付层强制改为恒返回未知或忽略 8192，进程正常退出但输出不符合预期，矩阵分别检出 6/6、6/6。测试 DLL 不用于正常回归。两套当前 Release DLL 各复跑上述六语言常规回归通过；首轮 Rust 专项在常规测试跳过、在矩阵显式执行；第二轮已将探针移出绑定项目。另以真实 ABI 3 DLL 逐语言验证错代拒绝 6/6。Windows CI 已加入此矩阵，本批未运行远端 CI。
+最终 3 轮 × 6 种绑定 × 2 种模式，36/36 进程、144/144 个样本 ID/状态组合通过。另在两个独立临时源码副本中将各绑定交付层强制改为恒返回未知或忽略 8192，进程正常退出但输出不符合预期，矩阵分别检出 6/6、6/6。测试 DLL 不用于正常回归。两套当前 Release DLL 各复跑上述六语言常规回归通过；首轮 Rust 专项在常规测试跳过、在矩阵显式执行；第二轮已将探针移出绑定项目。另以真实 ABI 3 DLL 逐语言验证错代拒绝 6/6。Windows CI 已加入此矩阵，远端结果见文末。
 
 ### 第二轮审查：ABI 前置检查、绑定身份与 SDK 边界
 
@@ -178,4 +178,22 @@ dbus-run-session -- python3 -B tests/pipewire/regression.py "$b/maa_pipewire_pro
 
 Windows 离线 `unittest discover -s tests` 共 52 项，51 通过，1 项仅适用于 Linux 私有 `/tmp` 会话而跳过；WSL `tests/test_pipewire_ci.py` 16/16（含该项）、`tests/test_sdk_archive.py` 2/2、普通 CTest 6/6。两套 Windows Release 的 25 个 `MaaWS` 导出分别与 `659490f4` 公开头逐名相符。项目检查、工作流 YAML 解析、生成 FFI 一致性和 `git diff --check` 通过。独立测试 DLL 在临时目录构建时 MSBuild 提示 MSB8029（增量构建目录），每轮重新生成会话标记并核对原始样本和子进程实际返回值，前两轮会话标记分别用于末轮 DLL 时均在样本 101 被拒绝。
 
-未跑本批远端 CI、macOS 原生、Go cgo、完整 PipeWire 协议矩阵或 Debug 全套。D04 不在本批范围。
+本地未跑 macOS 原生、Go cgo、完整 PipeWire 协议矩阵或 Debug 全套。D04 不在本批范围。
+
+## 远端 CI：构建与发布 #40（2026-12-21，UTC+08:00）
+
+`main` 推送 `c90c490a968f240c23cbe473409c9113b1f2ad20` 触发[运行 50647230141](https://github.com/AbyssRei/maa-capture/actions/runs/50647230141)。首次运行成功，耗时 8 分 45 秒，14 项成功、0 项失败、2 项按条件跳过，生成 7 个产物。普通分支推送未执行 `release` 和 `publish-pypi`，不是正式发布。
+
+| 任务 | 结果 |
+|---|---|
+| Windows x64、Linux x64、macOS arm64 构建 | 3/3，含 SDK 归档隔离检查、打包及解压消费 |
+| PipeWire 独立回归 | 1/1，状态与协议明细见下文 |
+| Python 绑定聚合 | 1/1 |
+| 三平台源码包独立重建 | 3/3 |
+| 最终 wheel 安装 | 6/6，三个平台各测 Python 3.12 和 3.x |
+
+[Windows 任务](https://github.com/AbyssRei/maa-capture/actions/runs/50647230141/job/156280497729)通过 Go cgo 回归和六语言 Manager 矩阵。Python、Node.js、Java、C#、Go、Rust 均在启用组（会话 1144374665）交付 `1,2,0,0`，在缺位组（会话 2144374665）交付 `0,0,0,0`，均拒绝全零替身。日志确认 `ABI 3 rejected before ABI 4 setup`，六语言也分别拒绝真实 ABI 3 DLL。这些是绑定契约证据，不是实机遮罩报告。
+
+[PipeWire 任务](https://github.com/AbyssRei/maa-capture/actions/runs/50647230141/job/156280498002)摘要：Ubuntu 26.04.1 LTS x86_64、GCC 15.2.0、CMake 4.5.1、Python 3.14.4，PipeWire 编译和链接版本均为 1.6.2。状态 CTest 29/29，协议 CTest 1/1；主场景 68/68、生命周期 4/4、策略 34/34，共 106 个唯一完成场景，摘要耗时 201 秒。仅隔离库执行该专项，未在正式 SDK 启用 PipeWire。
+
+GitHub CLI 遇到 HTTP 403 限流，改用 BaoCode 浏览器核对 Actions 运行页、任务矩阵、Windows 关键日志和 PipeWire 摘要。页面 4 条 Notice 均为 macOS arm64 runner 容量提示；未下载全部原始日志做逐行告警统计。上述结果只适用于该次运行的提交，不覆盖后续文档提交，也不改变真实 MASKED 未触发、自然回放未观测及跨 GPU 未验的结论。
