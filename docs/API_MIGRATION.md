@@ -9,6 +9,10 @@
 - x64 配置从 832 增至 880 字节，采样结构从 56 增至 64 字节。旧尺寸必须拒绝。`protected_content_status` 为独立三态，`reserved` 和 `reserved2` 必须为零。`max_native_sample_age_ns` 与 `max_sample_age_ns` 分开，不得回退到库侧时间。
 - 当前仅切换接口。PipeWire 暂不编入；请求 PipeWire 缓存或非零原生年龄限制会失败。遮罩报告未启用，返回 UNKNOWN，不代表没有遮罩。不要把结构中有字段当作可用能力。详见[集成契约](INTEGRATION.md)。
 
+### PipeWire 停用（仅隔离测试库）
+
+C/C++ 与六语言绑定沿用现有停用接口和采样类型。停用结束当前会话，不再只是暂停流；重复停用不重复释放，取图前必须重新连接。普通 daemon 同一 Manager 重连仍校验原来源，成功后 `session_id` 推进，不沿用上一会话的暂存帧或缓存。已交给调用方的独立帧仍可读。FD 授权是一次性的：停用后须用新授权创建新 Manager，原件由调用方管理，不应按进程级客户端是否消失判断流是否释放。Manager 操作仍须串行；跨线程中断使用取消句柄。清理失败后销毁并重建 Manager，不要重试旧授权。该变化没有启用正式 SDK 的 PipeWire，也没有切换无更新时的默认策略。
+
 ## 历史开发基线：C ABI 2 → 3（R06）
 
 `MaaWSFrameSampleInfo` 尾部追加 `native_sampled_at_ns`（u64）、`native_clock`（u32：0 未知、1 Windows QPC）和 `reserved`（u32，必须为零），结构大小因此改变。C ABI 和 SOVERSION 升至 3，函数名不变；`struct_size` 不能消除跨代布局不兼容。旧绑定必须调用 `MaaWSGetAbiVersion` 并在 ABI 不匹配时拒绝加载，不能只凭相同的函数名继续调用；更新绑定、头文件和库并成套重编译。软件版本暂为 3.0.0，将按发布策略另行提升，本变更尚未发布。
