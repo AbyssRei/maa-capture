@@ -20,7 +20,7 @@ STATES = {"pipewire_state", "pipewire_commit_cancel", "pipewire_commit_deadline"
           "pipewire_commit_early_link", "pipewire_fd_start_failure",
           "pipewire_route_paused", "pipewire_route_intermediate", "pipewire_route_last",
           "pipewire_route_error_text", "pipewire_route_query_failure", "pipewire_route_pause_return", "pipewire_route_resume_return",
-          "pipewire_route_first", "pipewire_route_error", "pipewire_route_budget", "pipewire_route_unknown",
+          "pipewire_route_empty_pool", "pipewire_route_first", "pipewire_route_error", "pipewire_route_budget", "pipewire_route_unknown",
           "pipewire_fd_inactive", "pipewire_fd_close", "pipewire_fd_reuse", "pipewire_fd_error",
           "pipewire_fd_loop_failure", "pipewire_fd_context_failure",
           "pipewire_fd_manager_loop_failure", "pipewire_fd_manager_context_failure"}

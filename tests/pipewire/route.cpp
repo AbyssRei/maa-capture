@@ -8,13 +8,14 @@
 
 namespace {
 pw_buffer buffers[2] {};
-int available, taken, returned, fail_at, flushes;
+int available, taken, returned, fail_at, flushes, queries, dequeues;
 int returns[2] {};
 bool fail_query;
 int secondary_errors;
 }
 
 extern "C" int pw_stream_get_time_n(pw_stream*, pw_time* time, size_t) {
+    ++queries;
     if (fail_query) {
         errno = EINVAL;
         return -EIO;
@@ -23,6 +24,7 @@ extern "C" int pw_stream_get_time_n(pw_stream*, pw_time* time, size_t) {
     return 0;
 }
 extern "C" pw_buffer* pw_stream_dequeue_buffer(pw_stream*) {
+    ++dequeues;
     return taken < available ? &buffers[taken++ % 2] : nullptr;
 }
 extern "C" int pw_stream_queue_buffer(pw_stream*, pw_buffer* buffer) {
@@ -107,11 +109,25 @@ struct PipeWireTestAccess {
             CHECK(!std::strcmp(unit.last_error().native_domain, "errno"));
             return;
         }
+        if (scenario == "empty_pool") {
+            // Link removal can unregister the entire pool before PAUSED.
+            route.registered_buffers = 0;
+            fail_query = true; // PipeWire 1.6.2 rejects time queries while paused.
+            const auto epoch = unit.route_epoch_;
+            notify(PW_LINK_STATE_PAUSED);
+            CHECK(flushes == 1 && queries == 0 && dequeues == 0);
+            CHECK(!unit.terminal_ && !unit.route_verified() && unit.route_epoch_ != epoch);
+            CHECK(unit.wait_ == Backend::Wait::Invalidated);
+            notify(PW_LINK_STATE_ACTIVE);
+            CHECK(unit.route_verified() && flushes == 1 && queries == 0 && dequeues == 0);
+            return;
+        }
         if (scenario == "query_failure") {
             notify(PW_LINK_STATE_PAUSED);
             available = 2;
             fail_query = true;
             notify(PW_LINK_STATE_ACTIVE);
+            CHECK(queries == 1);
             CHECK(taken == 2 && returned == 2 && !unit.route_verified() && unit.terminal_);
             CHECK(unit.source_error(MAA_WS_STAGE_CAPTURE));
             CHECK(unit.last_error().code == MAA_WS_CAPTURE_FAILED && unit.last_error().native_code == EIO);
