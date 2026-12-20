@@ -2,7 +2,7 @@
 
 2026-12-20。基线 [7fdbc87b](https://github.com/AbyssRei/maa-capture/commit/7fdbc87b43fafef83f1998b4b38aef0b0aeca686)，验证对象为该基线之上的 D02-1B 工作树，软件 3.0.0、C ABI 4。参见[分批计划](D01_D06_IMPLEMENTATION.md)、[第 1 批采样与失效验证](BATCH_1_PIPEWIRE_VALIDATION.md)、[D02-1 FD 所有权](D02_1_FD_VALIDATION.md)和[构建说明](BUILDING.md#linux-隔离-pipewire-回归)。
 
-**结论：来源身份保护通过本地 Linux 隔离库验收，尚未验证本阶段远端 CI。** 原版请求不存在的节点会收到其他来源的图像，并把图像标成请求的节点；当前实现拒绝该请求。即使配置仍指向正确来源，外部客户端改接其他来源后，捕获端也会拒绝交付。本阶段不启用正式 SDK 的 PipeWire，不宣称已实现完整停用、真实 Portal 授权或所有环境下零瞬时错误建链。
+**结论：来源身份保护通过本地 Linux 隔离库验收；`db05a64a` 修正队列恢复后，远端 CI 的 68 个协议场景已通过。** 原版请求不存在的节点会收到其他来源的图像，并把图像标成请求的节点；当前实现拒绝该请求。即使配置仍指向正确来源，外部客户端改接其他来源后，捕获端也会拒绝交付。本阶段不启用正式 SDK 的 PipeWire，不宣称已实现完整停用、真实 Portal 授权或所有环境下零瞬时错误建链。
 
 ## 1. 最终结果与证据范围
 
@@ -159,7 +159,20 @@ python3 -BI scripts/pipewire-ci.py summary
 
 ## 9. 未验收项与交接
 
-- **远端 CI 待补。** [D02-1 文档提交的运行](https://github.com/AbyssRei/maa-capture/actions/runs/50480061421)仅验证了当时的 29 个协议场景，不是当前 68 项的通过证据。后续按提交 SHA、运行 ID、实际系统与库版本、各平台任务和隔离日志另记。尚未发布。
+- **远端 CI 已通过（2026-12-20）。** `main` 推送 [db05a64a](https://github.com/AbyssRei/maa-capture/commit/db05a64a818ef93ad39223d92b6acef6d6a1bb90) 触发 [GitHub Actions #50597394771](https://github.com/AbyssRei/maa-capture/actions/runs/50597394771)，首次运行成功，无重试：14 项成功、0 项失败，`release` 和 `publish-pypi` 按分支规则跳过，未发布。
+
+  [pipewire-regression](https://github.com/AbyssRei/maa-capture/actions/runs/50597394771/job/156124436992) 在 Ubuntu 26.04.1 x64 上运行，GCC 15.2.0、CMake 4.5.1、PipeWire `1.6.2-1ubuntu1.3`、WirePlumber 0.5.13、libdrm 2.4.134。构建配置与第 8 节相同，只运行一轮。
+
+  | 检查 | 远端结果 |
+  | --- | --- |
+  | CI 离线清单 | `inventory` 通过，状态测试 28 项、协议入口 1 项 |
+  | 确定性状态 CTest | 28/28，含新增的 `pipewire_route_empty_pool` |
+  | 真实协议 CTest | `pipewire_protocol` 1/1，耗时 72.39 秒，68 个场景，日志末尾为 `All PipeWire protocol scenarios passed` |
+  | 三平台常规 Release CTest | Windows x64 FramePool ON 9/9、OFF 8/8；Linux x64 和 macOS ARM64 各 6/6 |
+
+  **修复前的远端失败：** 推送 [f54f6dd1](https://github.com/AbyssRei/maa-capture/commit/f54f6dd1) 后的 [源运行 #50594431437](https://github.com/AbyssRei/maa-capture/actions/runs/50594431437) 在 `pipewire-regression` 的协议场景步骤失败，最后启动的场景是 `route-replaced`，该提交的源运行保持失败。原因已在本机隔离复现：原链接移除后流进入 PAUSED 且注册缓冲数为 0，队列恢复仍查询流时间，PipeWire 1.6.2 对该查询返回 `-EIO`，于是进入终止路径而不是等待下一次 ACTIVE。`db05a64a` 改为注册缓冲数为 0 时直接跳过查询，`flush`、非空队列的查询和既有失败断言不变。
+
+  **本地对照：** 同一隔离 Release 构建分别加载 PipeWire 1.4.11 和 1.6.2。`empty_pool` 修复前失败 3/3，修复后失败 0/5；两个运行时上确定性状态测试均为 28/28，协议入口均通过（68.12 秒和 67.05 秒），各一轮。1.6.2 一侧的 daemon 和客户端工具加载 Ubuntu 包中的运行库，WirePlumber 为本机版本，不计作真实桌面或 Portal 验收。
 - **跨平台与 ABI。** 早期 D02-1B 工作树的 Windows Release 非桌面测试 FramePool ON 9/9、OFF 8/8，两套各 25 个导出；不能算作后续 C+ 与最终修订的 Windows 原生复验。最终未重跑 Windows 桌面、macOS 原生或六语言错代拒绝矩阵。隔离库不作为 SDK 安装或发布。
 - **环境边界。** 未完成真实 Portal 授权、撤权、受限 Registry、DMA-BUF、跨版本缓冲重注册或真实桌面验收。cookie 仅为实例提示，无法追溯首次解析前的编号复用；只证明当前连接可见的直接链路，不验证任意中间节点。首个 Link 确认前到达的唯一帧可能被丢弃；排空不能排除之后才到达的在途媒体数据。
 - **D02-2 仍待实施。** 普通 daemon 停用仍保留原生资源，重连时才重新枚举。早期同源重连虽取得新像素和样本，`session_id` 仍为 1。完整停用、服务端节点回收、会话代次推进、取消与资源压力循环须分别验收。隔离库保留的最多三次超时回放不是第 3 批 D01 正式默认策略。
