@@ -89,7 +89,9 @@ CONNECT_PENDING 与交付时间仍可记录。元数据随独立帧保存。
 
 ABI 4 的 `MaaWSFrameSampleInfo` 保留 `native_sampled_at_ns`（u64）、`native_clock`（u32，0 为未知、1 为 Windows QPC）和 `reserved`（u32，必须为零）。Windows FramePool 的 `SystemRelativeTime` 和 DXGI 的 `LastPresentTime` 归一化为单调 QPC 纳秒；零值、无效时间或仅指针更新时原生时间未知。其他后端及自定义来源的原生时间未知。缓存复用保留原样本的原生元数据。这不是应用渲染时间，也不证明内容发生变化；不能将它与库侧时间混为一谈。
 
-采样结构 `protected_content_status` 为 0（未知）、1（系统未报告遮罩）或 2（系统报告遮罩），`reserved2` 必须为零。当前未报告 `MAA_WS_FEATURE_PROTECTED_CONTENT`，状态始终为 0。未知不能推断内容完整。
+采样结构 `protected_content_status` 为 0（未知）、1（系统未报告遮罩）或 2（系统报告遮罩），`reserved2` 必须为零。Windows 运行库声明 `MAA_WS_FEATURE_PROTECTED_CONTENT`（8192），表示 DXGI 支持报告，不表示每个后端都有报告。能力位缺失、未知编码、其他后端和自定义来源均按未知处理。
+
+DXGI 只读取同一成功帧的 `ProtectedContentMaskedOut`。窗口 ROI 沿用整个输出的报告，不能定位遮罩。暂存和回放保留原值，新帧独立取值，原生时间未知不影响报告。0 和 1 都不能证明内容完整；2 不改变截图成败。不要根据像素颜色推断遮罩。
 
 ### 内嵌策略
 

@@ -127,7 +127,79 @@ ctest --test-dir build-desktop -C Release --output-on-failure
 桌面测试父进程的 180 秒超时是测试保护，不代表库支持硬取消。
 [Python 旧库回归](../bindings/python/tests/test_old_library.py)使用 ABI 3 库验证新绑定拒绝错代加载。[C 切换回归](../scripts/check-legacy-c-consumer.py)用 ABI 4 安装目录验证 25 个导出、ABI 3 调用方版本拒绝、旧配置拒绝及旧采样尺寸不写入。
 
+Windows x64 安装六语言依赖后，在仓库根运行 `python -BI tests/binding_mask/run.py <独立构建目录> --abi3 <真实旧版DLL>`（可用 `--jna <jar>` 指定本地 JNA）。本地省略 `--abi3` 只跳过该错代负例；Windows CI 使用本次构建的冻结 ABI 3 DLL 验证拒绝发生在配置 ABI 4 签名之前。
+
+[绑定遮罩矩阵](../tests/binding_mask/run.py) 先从 C ABI 核验输入，再让六种公开 Manager 在独立进程中读取连续样本。声明和未声明 8192 的两个 DLL 均交付原值 1、2、0、99；没有能力或编码未知时绑定必须返回 0。第三个 DLL 刻意提供与缺位场景相同的样本编号和全零结果；必须仅因其会话标识不同被拒绝。标识由独立测试工程在配置时按模式生成，并经实际交付的 `session_id` 读回，不是文件哈希。各探针从统一执行器接收目标、方法和帧数。所有专用探针及替身都在 SDK 归档范围外，不访问桌面，不得放入正式库搜索路径。实机 DXGI 证据另验。
+
+SDK 解包验证拒绝遮罩测试工程目录、原 Rust 专用探针及原 C# `--mask-fixture` 入口；正式库仍须与清单哈希一致。运行 `python -BI tests/test_sdk_archive.py` 可独立检查误入包的反例与普通绑定测试的保留。
+
 Windows x64 CI 额外运行反向错代检查。C 切换脚本的 `--build-abi3 <新目录>` 需要完整 Git 历史，从脚本固定的 `07f9222e` 构建 Release、FramePool OFF 的真实 ABI 3 SDK。完成当前绑定的编译及同代运行后，在仓库根目录运行 `./scripts/check-abi3-bindings.ps1 -NativeDir <新目录>/sdk/bin`（Rust 仍链接当前 ABI 4 导入库）。[六语言检查](../scripts/check-abi3-bindings.ps1)使用独立进程，只有明确的 ABI 不匹配才通过，缺少依赖或其他创建错误均失败。旧 SDK 仅用于测试，不加入分发包。
+
+### Windows D03 同代旧库能力位对照
+
+与 ABI 3 错代检查不同，这里使用未接入 D03 的真实 ABI 4 基线 `659490f4`，检查 4096（PipeWire 缓存）、8192（遮罩报告）、16384（原生年龄）三位在基线全部关闭，在接入 D03 的 Windows DLL 中仅 8192 开启。以下命令从仓库根目录在 Git Bash 中执行；只归档已提交源码，在全新临时目录构建旧库，保留日志和 DLL，不修改或重配工作区现有构建。当前两套 Release DLL 须已构建，按实际目录修改路径。生成器示例为 Visual Studio 18 2026，须使用支持 FramePool 的 Windows SDK。
+
+```sh
+set -euo pipefail
+root=$(mktemp -d)
+printf 'baseline_root=%s\n' "$root"
+mkdir "$root/src"
+commit=$(git rev-parse '659490f4^{commit}')
+git archive --format=tar --output="$root/baseline.tar" "$commit"
+sha256sum "$root/baseline.tar"
+tar -xf "$root/baseline.tar" -C "$root/src"
+printf '%s\n' "$commit" > "$root/src/SOURCE_COMMIT"
+for fp in ON OFF; do
+  b="$root/$fp"
+  cmake -S "$root/src" -B "$b" -G 'Visual Studio 18 2026' -A x64 \
+    -DMWS_ENABLE_FRAMEPOOL="$fp" -DMWS_BUILD_TESTS=OFF \
+    -DMWS_BUILD_SAMPLES=OFF -DMWS_BUILD_DESKTOP_TESTS=OFF > "$b-configure.log" 2>&1
+  cmake --build "$b" --config Release --target maa-capture --parallel 4 > "$b-build.log" 2>&1
+done
+
+probe() {
+  python -I - "$1" "$2" "$3" "$4" <<'PY'
+import ctypes as C, hashlib, json, sys
+from pathlib import Path
+
+p = Path(sys.argv[1]).resolve(strict=True)
+expected_mask, expected_framepool = map(int, sys.argv[2:4])
+expected_commit = sys.argv[4]
+manifest = json.loads((p.parent.parent / 'maa-capture-build-Release.json').read_text())
+sha = hashlib.sha256(p.read_bytes()).hexdigest()
+lib = C.CDLL(str(p))
+lib.MaaWSGetAbiVersion.argtypes = []
+lib.MaaWSGetAbiVersion.restype = C.c_uint32
+lib.MaaWSGetApiFeatures.argtypes = []
+lib.MaaWSGetApiFeatures.restype = C.c_uint64
+abi, features = lib.MaaWSGetAbiVersion(), lib.MaaWSGetApiFeatures()
+mask = features & (4096 | 8192 | 16384)
+print(f'{p}: ABI={abi} features={features:#x} three_bits={mask:#x} '
+      f'framepool={int(bool(features & 16))} sha256={sha} commit={manifest["commit"]}')
+assert sha == manifest['native_sha256']
+assert abi == manifest['abi'] == 4
+assert mask == expected_mask
+assert int(bool(features & 16)) == expected_framepool == manifest['options']['framepool']
+if expected_commit:
+    assert manifest['commit'] == expected_commit
+PY
+}
+for round in 1 2 3; do
+  printf 'Round %s\n' "$round"
+  probe "$root/ON/Release/maa-capture.dll" 0 1 "$commit"
+  probe "$root/OFF/Release/maa-capture.dll" 0 0 "$commit"
+  probe "$PWD/build-manager-cleanup/Release/maa-capture.dll" 8192 1 ''
+  probe "$PWD/build-manager-cleanup-no-framepool/Release/maa-capture.dll" 8192 0 ''
+done | tee "$root/features-comparison.log"
+```
+
+每次在独立 Python 进程按绝对路径加载指定 DLL，直接查询原生导出，不依赖当前绑定的解码。每种配置预期三次通过，ABI 均为 4；对照的完整功能掩码在该基线与 D03 分别为 FramePool ON `0x0fdf` / `0x2fdf`、OFF `0x0fcf` / `0x2fcf`。这只验证能力宣告及其差异，不验证真实帧遮罩触发。
+
+### Windows D03 实机 ROI
+
+在已有 VS x64 Release、FramePool ON、启用桌面测试的构建目录上运行 `python -I -B -u scripts/verify-dxgi-roi.py <构建目录>`。该入口会重建 ROI 及其依赖，在活动本地桌面上运行普通自有窗口，记录加载库与阶段耗时。退出 77 表示未观测到自然回放，不能算作通过；详见[实机复验边界](D03_ROI_RECHECK.md)。
+
+### Windows 桌面持续流
 
 `maa_capture_desktop --soak-seconds 120 --output <新目录>` 另外执行持续流及句柄/GDI 对象稳定性检查；
 这不是 Qt 应用 QThread 或冻结包的验收。

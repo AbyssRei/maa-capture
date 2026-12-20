@@ -7,7 +7,7 @@
 - 创建统一为 `MaaWSManagerCreate(&options, &error)`，删除 `MaaWSManagerCreateWithPolicy` 和 `MaaWSManagerCreateAdvanced`，公开 `MaaWS` 导出从 27 个变为 25 个。配置清零，设置配置、目标及错误结构的 `struct_size`；`options.policy` 是按值嵌入的 48 字节策略，没有自己的尺寸头。`MaaWSAdvancedCapturePolicy` 与 `MAA_WS_FEATURE_ADVANCED_POLICY` 退役。C++ 使用 `options.policy.flags` 等同名字段。
 - 六语言统一使用[单份 CaptureOptions](../bindings/README.md)。把顶层 FramePool 缓存参数移入策略；Rust 不再提供 `new_with_policy`，将策略写入 `CaptureOptions.policy` 后调用 `Manager::new`。
 - x64 配置从 832 增至 880 字节，采样结构从 56 增至 64 字节。旧尺寸必须拒绝。`protected_content_status` 为独立三态，`reserved` 和 `reserved2` 必须为零。`max_native_sample_age_ns` 与 `max_sample_age_ns` 分开，不得回退到库侧时间。
-- 正式 SDK 仍不编入 PipeWire；请求 PipeWire 缓存或非零原生年龄限制会失败。遮罩报告未启用，返回 UNKNOWN，不代表没有遮罩。不要把结构中有字段当作可用能力。详见[集成契约](INTEGRATION.md)。
+- 正式 SDK 仍不编入 PipeWire；请求 PipeWire 缓存或非零原生年龄限制会失败。Windows DXGI 现在声明 `MAA_WS_FEATURE_PROTECTED_CONTENT`（8192），`protected_content_status` 不再恒为 0。旧库缺位、其他后端及自定义来源按 UNKNOWN 处理。1 仅表示系统未报告遮罩，2 表示系统报告遮罩；窗口裁剪继承整个输出的报告，不表示窗口内一定有遮罩。不要把结构中有字段当作可用能力。详见[集成契约](INTEGRATION.md)。
 
 ### PipeWire 静态画面与显式缓存（仅隔离测试库）
 
