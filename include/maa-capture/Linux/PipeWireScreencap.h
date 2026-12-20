@@ -81,6 +81,7 @@ private:
     friend struct PipeWireTestAccess;
     /* ---- Internal cleanup ---- */
     void close_internal();
+    int drain_disconnect();
 
     /* ---- PipeWire ---- */
     bool pw_init();
@@ -108,7 +109,7 @@ private:
     uint32_t route_error_ = 0;
     uint64_t route_epoch_ = 0, published_route_ = 0;
     bool loop_started_ = false;
-    bool resolve_on_connect_ = false;
+    bool stream_connected_ = false;
 
     /* ---- PipeWire callbacks (static) ---- */
     static void pw_on_core_error(void* data, uint32_t id, int seq, int res, const char* message);

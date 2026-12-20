@@ -16,6 +16,18 @@
 
 #define CHECK(x) do { if (!(x)) throw std::runtime_error(#x); } while (0)
 
+static int global_refs;
+extern "C" void pw_init(int* argc, char** argv[]) {
+    static auto real = reinterpret_cast<decltype(&pw_init)>(dlsym(RTLD_NEXT, "pw_init"));
+    real(argc, argv);
+    ++global_refs;
+}
+extern "C" void pw_deinit() {
+    static auto real = reinterpret_cast<decltype(&pw_deinit)>(dlsym(RTLD_NEXT, "pw_deinit"));
+    --global_refs;
+    real();
+}
+
 namespace {
 int sockets[2], calls = 0, recycled = -1;
 struct stat original {}, replacement {};
@@ -182,6 +194,8 @@ int main(int argc, char** argv) {
         else if (!std::strcmp(argv[1], "manager_context_failure")) test_initialization(Fault::Context, true);
         else return 2;
         CHECK(matches(sockets[0], original) && matches(sockets[1], replacement));
+        if (global_refs) std::fprintf(stderr, "unbalanced PipeWire init references: %d\n", global_refs);
+        CHECK(global_refs == 0);
         close(sockets[0]);
         close(sockets[1]);
     } catch (const std::exception& e) {

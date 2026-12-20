@@ -96,6 +96,12 @@ class Checks(unittest.TestCase):
             with self.assertRaises(ValueError):
                 ci['require_exact'](bad, ci['SCENARIOS'])
 
+    def test_lifecycle_inventory(self):
+        actual = ci['executor_names']('--list-lifecycle')
+        self.assertEqual(len(actual), 4)
+        self.assertTrue(ci['LIFECYCLE'].isdisjoint(ci['SCENARIOS']))
+        ci['require_exact'](actual, ci['LIFECYCLE'])
+
     def test_head_tail_and_limits(self):
         for read in (ci['bounded_log'], ci['bounded_stream']):
             for size in (0, 64, 65536, 65537, 3 * MIB):
