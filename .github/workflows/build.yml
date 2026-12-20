@@ -44,7 +44,9 @@ jobs:
       - uses: actions/setup-dotnet@v6
         with: {dotnet-version: '10.0.x'}
       - uses: actions/setup-go@v7
-        with: {go-version: stable}
+        with:
+          go-version: stable
+          cache: false
       - uses: actions-rust-lang/setup-rust-toolchain@v2
         with: {toolchain: stable, cache: false}
       - name: Check project and generated ABI
@@ -106,13 +108,18 @@ jobs:
           $fixture = if ($IsWindows) { @('--build-abi3', (Join-Path $env:RUNNER_TEMP 'abi3')) } else { @() }
           python scripts/check-legacy-c-consumer.py --prefix build-compat-install @fixture
           if ($LASTEXITCODE) { throw 'ABI 4 cutover regression failed' }
+      - name: Check binding dependency policies offline
+        run: |
+          ./tests/test_fetch_jna.ps1
+          python -BI tests/test_npm_scripts.py
+          if ($LASTEXITCODE) { throw 'npm install-script policy regression failed' }
       - name: Binding syntax and type checks
         run: |
           cargo check --locked --manifest-path bindings/rust/Cargo.toml --examples
           if ($LASTEXITCODE) { throw 'Rust check failed' }
           Push-Location bindings/nodejs
           try {
-            npm install --no-package-lock --no-audit --no-fund
+            python -BI ../../scripts/install-node-deps.py
             if ($LASTEXITCODE) { throw 'npm failed' }
             npm run typecheck
             if ($LASTEXITCODE) { throw 'Node typecheck failed' }

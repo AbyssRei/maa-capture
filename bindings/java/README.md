@@ -1,5 +1,7 @@
 # Java（Windows x64，ABI 4）
 
+使用 PowerShell 7.2+。脚本从 Maven Central 选择最新的三段数字稳定版，输出实际版本；下载和复用前依次尝试 SHA-512、SHA-256 摘要。仅当两个摘要都返回 404 时，改用 JNA 官方仓库同版本 `dist/jna.jar` 的 SHA-256 比对。无法核实或内容不符则失败，不回退到 SHA-1。动态校验不等同于预先审定的固定摘要。临时网络错误和限流每个请求最多尝试 4 次。超时参数为 45 秒；支持 `OperationTimeoutSeconds` 的 PowerShell 另设 45 秒读取空闲超时，不保证请求总耗时上限。服务端要求等待超过 60 秒时停止。
+
 运行 JNA 示例：
 
 ```powershell
