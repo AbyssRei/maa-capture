@@ -45,7 +45,8 @@ void test_direct(bool inactive) {
     close(slot);
 }
 
-enum class Fault { None, Loop, Context };
+enum class Fault { None, Loop, Context, Start };
+pw_thread_loop* capture_loop = nullptr;
 Fault fault = Fault::None;
 int attempts = 0;
 
@@ -61,7 +62,7 @@ void test_initialization(Fault failure, bool through_manager) {
         CHECK(dup2(sockets[1], slot) == slot);
         CHECK(error.code == MAA_WS_CAPTURE_FAILED && error.stage == MAA_WS_STAGE_CONNECT);
         CHECK(error.method == MAA_WS_METHOD_PIPEWIRE && !std::strcmp(error.native_domain, "errno"));
-        CHECK(error.native_code == (failure == Fault::Loop ? EMFILE : ENOMEM));
+        CHECK(error.native_code == (failure == Fault::Loop ? EMFILE : failure == Fault::Context ? ENOMEM : EAGAIN));
     };
     if (through_manager) {
         MaaWSCaptureOptions options {};
@@ -86,7 +87,7 @@ void test_initialization(Fault failure, bool through_manager) {
         unit.inactive();
         unit.close();
     }
-    CHECK(attempts == 1 && calls == 0 && matches(slot, replacement));
+    CHECK(attempts == 1 && calls == (failure == Fault::Start ? 1 : 0) && matches(slot, replacement));
     close(slot);
 }
 
@@ -127,7 +128,19 @@ extern "C" pw_thread_loop* pw_thread_loop_new(const char* name, const spa_dict* 
         return nullptr;
     }
     auto next = reinterpret_cast<decltype(&pw_thread_loop_new)>(dlsym(RTLD_NEXT, "pw_thread_loop_new"));
-    return next ? next(name, props) : nullptr;
+    auto* loop = next ? next(name, props) : nullptr;
+    if (name && !std::strcmp(name, "maa-capture")) capture_loop = loop;
+    return loop;
+}
+
+extern "C" int pw_thread_loop_start(pw_thread_loop* loop) {
+    if (fault == Fault::Start && loop == capture_loop) {
+        ++attempts;
+        errno = EINVAL; // return value, not stale errno, is authoritative
+        return -EAGAIN;
+    }
+    auto next = reinterpret_cast<decltype(&pw_thread_loop_start)>(dlsym(RTLD_NEXT, "pw_thread_loop_start"));
+    return next ? next(loop) : -ENOSYS;
 }
 
 extern "C" pw_context* pw_context_new(pw_loop* loop, pw_properties* props, size_t size) {
@@ -140,8 +153,12 @@ extern "C" pw_context* pw_context_new(pw_loop* loop, pw_properties* props, size_
     return next ? next(loop, props, size) : nullptr;
 }
 
-extern "C" pw_core* pw_context_connect_fd(pw_context*, int fd, pw_properties*, size_t) {
+extern "C" pw_core* pw_context_connect_fd(pw_context* context, int fd, pw_properties* props, size_t size) {
     ++calls;
+    if (fault == Fault::Start) {
+        auto next = reinterpret_cast<decltype(&pw_context_connect_fd)>(dlsym(RTLD_NEXT, "pw_context_connect_fd"));
+        if (next) return next(context, fd, props, size);
+    }
     // PipeWire consumes the duplicate on error. Immediately recycle its number
     // for the other socket endpoint to detect a second close during rollback.
     if (fd != sockets[0] && matches(fd, original) && close(fd) == 0)
@@ -160,6 +177,7 @@ int main(int argc, char** argv) {
         else if (!std::strcmp(argv[1], "error")) test_handoff(true);
         else if (!std::strcmp(argv[1], "loop_failure")) test_initialization(Fault::Loop, false);
         else if (!std::strcmp(argv[1], "context_failure")) test_initialization(Fault::Context, false);
+        else if (!std::strcmp(argv[1], "start_failure")) test_initialization(Fault::Start, true);
         else if (!std::strcmp(argv[1], "manager_loop_failure")) test_initialization(Fault::Loop, true);
         else if (!std::strcmp(argv[1], "manager_context_failure")) test_initialization(Fault::Context, true);
         else return 2;

@@ -16,13 +16,26 @@ MIB = 1024 * 1024
 BUDGET = 16 * MIB
 # Intentionally independent of the executor: deleting a scenario must fail CI.
 STATES = {"pipewire_state", "pipewire_commit_cancel", "pipewire_commit_deadline",
-          "pipewire_commit_format", "pipewire_commit_choice",
+          "pipewire_commit_format", "pipewire_commit_choice", "pipewire_commit_identity",
+          "pipewire_commit_early_link", "pipewire_fd_start_failure",
+          "pipewire_route_paused", "pipewire_route_intermediate", "pipewire_route_last",
+          "pipewire_route_error_text", "pipewire_route_query_failure", "pipewire_route_pause_return", "pipewire_route_resume_return",
+          "pipewire_route_first", "pipewire_route_error", "pipewire_route_budget", "pipewire_route_unknown",
           "pipewire_fd_inactive", "pipewire_fd_close", "pipewire_fd_reuse", "pipewire_fd_error",
           "pipewire_fd_loop_failure", "pipewire_fd_context_failure",
           "pipewire_fd_manager_loop_failure", "pipewire_fd_manager_context_failure"}
 PROTOCOL = {"pipewire_protocol"}
 SCENARIOS = {"normal", "fresh", "age", "short", "wrong-order-control", "color-only",
-             "format-cycle", "deadline", "cancel", "consecutive",
+             "format-cycle", "deadline", "cancel", "consecutive", "route-queued", "route-flush-failure",
+             "override-autoconnect", "override-trailing",
+             "route-extra-waiting", "route-extra-pending", "route-extra-cached", "route-extra-removed",
+             "route-replaced", "route-relinked",
+             "connect-error", "rollback-error", "conversion-format",
+             "registry-disconnect", "conversion-pause", "override-node", "override-node-fd", "override-props",
+             "override-same", "override-same-props", "override-ok", "override-duplicate", "override-bad",
+             "override-delete", "override-fallback", "override-move", "override-legacy", "override-rule", "override-rule-move",
+             "identity-invalid", "identity-missing", "identity-missing-fd", "identity-same", "identity-same-number",
+             "identity-replacement", "identity-first-timeout", "identity-restart", "identity-dual", "identity-dual-failure",
              "fd-errors", "fd-destroy", "fd-inactive", "fd-rollback", "fd-timeout", "fd-keep", "fd-reuse"} | {
     f"{event}-{phase}" for event in ("switch", "resize", "remove", "server")
     for phase in ("before-request", "waiting", "first-pending")
