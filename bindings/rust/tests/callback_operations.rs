@@ -16,3 +16,11 @@ fn capture_report_resets_and_inactive_reports(){
 }
 #[test]
 fn drop_swallows_callback_panic(){let result=std::panic::catch_unwind(||{let mut m=manager();assert!(m.register_custom("test",||Some(frame()),||std::panic::panic_any(99u32)).unwrap());assert!(m.connect());});assert!(result.is_ok());}
+
+#[test]
+fn runtime_rejects_pipewire_cache() {
+    let mut options = CaptureOptions::new(Target::custom("test", 8).unwrap());
+    options.policy.flags = maa_capture::CapturePolicy::PIPEWIRE_CACHE;
+    let error = Manager::new(options).err().expect("unavailable PipeWire cache accepted");
+    assert!(error.contains("PipeWire caching"), "{error}");
+}

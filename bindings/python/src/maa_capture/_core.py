@@ -216,6 +216,9 @@ class Manager:
         self._lib = _loader.load()
         e = _new(F.MaaWSError)
         features = self._lib.MaaWSGetApiFeatures()
+        if isinstance(options.target, PipeWireTarget) and not (self._lib.MaaWSManagerGetAvailableMethods() & 64 and features & 4096):
+            # Earlier isolated libraries advertised the method but implicitly replayed frames.
+            raise RuntimeError("PipeWire is temporarily unavailable")
         if native.policy.max_native_sample_age_ns and not features & 16384:
             raise RuntimeError("Native sample age policy is not available yet")
         if native.policy.flags & 32 and not features & 4096:

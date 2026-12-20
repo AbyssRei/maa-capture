@@ -168,7 +168,10 @@ def target_native(target):
         if not out.window_id or out.platform not in (1, 2):
             raise ValueError("Window requires a nonzero ID and Windows(1)/macOS(2) platform")
     elif isinstance(target, PipeWireTarget):
-        raise RuntimeError("PipeWire is temporarily unavailable")
+        out.type, out.platform = 3, 4
+        out.pipewire_fd = integer(target.fd, 32, signed=True)
+        out.node_id = integer(target.node_id, 32)
+        out.scope = integer(target.scope, 32)
     elif isinstance(target, WlrTarget):
         out.type, out.platform = 4, 4
         out.socket_name = text(target.socket_name, 256)

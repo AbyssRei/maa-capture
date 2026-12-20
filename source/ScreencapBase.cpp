@@ -155,6 +155,14 @@ std::optional<CaptureFrame> TargetScreencapBase::screencap() {
     // PipeWire resolves a static node descriptor (no pixel geometry). Its
     // negotiated generation, not a comparison with 0x0, validates the sample.
     const bool stream = method_ == MAA_WS_METHOD_PIPEWIRE;
+    const auto verify_publication = [&](const CaptureFrame& candidate) {
+        if (!stream) return true;
+        const bool valid = validate_pending_frame(candidate);
+        // Revalidation may block on the media loop. Termination takes priority,
+        // even if the source also became invalid while acquiring that lock.
+        if (operation_ && !operation_->check(error_, method_)) return false;
+        return valid && (!operation_ || operation_->accepts(candidate, error_));
+    };
     if (cached_frame_ && !stream) {
         MaaWSError mismatch {};
         if (!detail::same_source(cached_frame_->source, before, mismatch)) invalidate_cache("layout");
@@ -184,7 +192,7 @@ std::optional<CaptureFrame> TargetScreencapBase::screencap() {
                 && detail::same_source(before, after, error_) && (stream || detail::same_source(cached_frame_->source, after, error_))
                 && validate_pending_frame(*cached_frame_) && (!operation_ || operation_->accepts(replay,error_))) {
                 replay.image = replay.image.clone();
-                if (stream && !validate_pending_frame(replay)) { invalidate_cache("stream"); return {}; }
+                if (!verify_publication(replay)) { invalidate_cache("stream"); return {}; }
                 if (diagnostics_) {
                     const auto count = ++replay_count_;
                     if (count <= 4 || !(count & (count - 1))) LogDebug << "event=cache_replay method=" << method_ << " sample=" << replay.sample.sample_id
@@ -213,12 +221,15 @@ std::optional<CaptureFrame> TargetScreencapBase::screencap() {
     frame.sample = {sizeof(MaaWSFrameSampleInfo), MAA_WS_SAMPLE_NEW, ++next_sample_, source_.timestamp_ns, 0, capture_session_,
                     native_sampled_at_ns_, native_sampled_at_ns_ ? MAA_WS_NATIVE_CLOCK_WINDOWS_QPC : MAA_WS_NATIVE_CLOCK_UNKNOWN, 0};
     if (operation_ && !operation_->accepts(frame,error_)) return {};
+    // A stream can renegotiate after capture_image releases its loop lock.
+    // Check after any copy, even when no replay cache was requested.
+    std::optional<CaptureFrame> copy;
     if (cache_timeout_) {
-        auto copy = frame;
-        copy.image = frame.image.clone();
-        if (stream && !validate_pending_frame(frame)) { invalidate_cache("stream"); return {}; }
-        cached_frame_ = std::move(copy);
+        copy = frame;
+        copy->image = frame.image.clone();
     }
+    if (!verify_publication(frame)) { invalidate_cache("stream"); return {}; }
+    if (copy) cached_frame_ = std::move(copy);
     return frame;
 }
 }

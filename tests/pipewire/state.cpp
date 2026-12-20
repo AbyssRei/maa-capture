@@ -13,6 +13,7 @@
 
 extern "C" void mws_test_pw_before_conversion(void (*)());
 extern "C" unsigned mws_test_pw_pauses();
+extern "C" unsigned mws_test_pw_formats();
 
 #define CHECK(x) do { if (!(x)) throw std::runtime_error(#x); } while (0)
 
@@ -274,11 +275,58 @@ struct PipeWireTestAccess {
         CHECK(!unit.capture_image() && unit.last_error().code == MAA_WS_LAYOUT_CHANGED);
         CHECK(!mws_test_pw_pauses() && !unit.published_generation_);
     }
+    static void wait_for_rgba(Backend& unit) {
+        // A Format(null) event or transient PAUSED is not an idle, usable stream.
+        for (int i = 0; i < 400; ++i) {
+            pw_thread_loop_lock(unit.pw_thread_loop_);
+            const bool ready = unit.route_verified() && unit.format_.pixel == SPA_VIDEO_FORMAT_RGBA &&
+                               pw_stream_get_state(unit.pw_stream_, nullptr) == PW_STREAM_STATE_STREAMING;
+            pw_thread_loop_unlock(unit.pw_thread_loop_);
+            if (ready) return;
+            usleep(5000);
+        }
+        throw std::runtime_error("RGBA route did not return to streaming");
+    }
     static void expire(Backend& unit) { unit.change_format(rgba); unit.change_format(bgra); }
 };
 
+// Trigger a real producer renegotiation after the native conversion has
+// committed, before the direct C++ publisher can return its frame.
+struct LateFormat : PipeWireScreencap {
+    using PipeWireScreencap::PipeWireScreencap;
+    bool switched = false;
+    std::optional<Image> capture_image() override {
+        auto image = PipeWireScreencap::capture_image();
+        if (switched) return image;
+        switched = true;
+        CHECK(image);
+        switch_format(*this);
+        return image;
+    }
+    static void switch_format(PipeWireScreencap& unit) {
+        const auto before = mws_test_pw_formats();
+        auto* command = std::fopen("switch", "w");
+        CHECK(command && !std::fclose(command));
+        for (int i = 0; i < 400 && mws_test_pw_formats() == before; ++i) usleep(5000);
+        CHECK(mws_test_pw_formats() != before);
+        PipeWireTestAccess::wait_for_rgba(unit);
+    }
+};
+
+struct LateCommit : PipeWireScreencap {
+    using PipeWireScreencap::PipeWireScreencap;
+    bool armed = false;
+    void set_operation(std::shared_ptr<CaptureOperation> operation) override {
+        ScreencapBase::set_operation(operation);
+        if (!operation && armed) {
+            armed = false;
+            LateFormat::switch_format(*this);
+        }
+    }
+};
+
 struct Fixture : PipeWireScreencap {
-    Fixture() : PipeWireScreencap(CaptureTarget::pipewire(-1, 11)) { PipeWireTestAccess::start(*this); }
+    Fixture() : PipeWireScreencap(CaptureTarget::pipewire(-1, 11), true) { PipeWireTestAccess::start(*this); }
     bool expire_on_copy = false, expire_on_unbind = false, timeout = false;
     std::optional<Image> capture_image() override {
         if (timeout) {
@@ -298,6 +346,61 @@ struct Fixture : PipeWireScreencap {
         ScreencapBase::set_operation(std::move(operation));
     }
 };
+struct CaptureCancellationTestAccess {
+    static void arm(CaptureCancellation& signal) { signal.state_.store(2); }
+};
+
+// Trigger only at the final check of the candidate being handed to the caller,
+// never during validation of the original cached NEW sample.
+struct LatePolicy : Fixture {
+    uint32_t fault = 0;
+    bool fired = false;
+    bool validate_pending_frame(const CaptureFrame& frame) override {
+        if (!Fixture::validate_pending_frame(frame)) return false;
+        if (fault && !fired && (!timeout || frame.sample.flags == MAA_WS_SAMPLE_REUSED)) {
+            fired = true;
+            if (fault == MAA_WS_CANCELLED) CHECK(operation_->cancellation->request());
+            else if (fault == MAA_WS_DEADLINE_EXCEEDED) operation_->deadline_ns = 0;
+            else {
+                while (capture_clock_ns() - frame.sample.sampled_at_ns <= operation_->max_sample_age_ns) usleep(500);
+            }
+        }
+        return true;
+    }
+};
+
+static void direct_policy() {
+    unsigned failures = 0;
+    for (bool replay : {false, true}) {
+        for (auto fault : {MAA_WS_CANCELLED, MAA_WS_DEADLINE_EXCEEDED, MAA_WS_STALE_FRAME}) {
+            LatePolicy unit;
+            auto operation = std::make_shared<CaptureOperation>();
+            operation->epoch = 2;
+            operation->cancellation = std::make_shared<CaptureCancellation>();
+            CaptureCancellationTestAccess::arm(*operation->cancellation);
+            if (fault == MAA_WS_STALE_FRAME) operation->max_sample_age_ns = 50'000'000;
+            unit.set_operation(operation);
+            if (replay) CHECK(unit.screencap());
+            unit.timeout = replay;
+            unit.fault = fault;
+            auto frame = unit.screencap();
+            std::fprintf(stderr, "late policy replay=%d fault=%u fired=%d returned=%d error=%u\n",
+                         int(replay), fault, int(unit.fired), int(bool(frame)), unit.last_error().code);
+            if (!unit.fired || frame || unit.last_error().code != fault) ++failures;
+        }
+    }
+    CHECK(failures == 0);
+    Fixture samples;
+    const auto old = samples.screencap();
+    PipeWireTestAccess::expire(samples);
+    const auto current = samples.screencap();
+    CHECK(old && current && !samples.validate_pending_frame(*old));
+    CHECK(samples.validate_pending_frame(*current));
+    samples.timeout = true;
+    const auto replay = samples.screencap();
+    CHECK(replay && replay->sample.sample_id == current->sample.sample_id && replay->sample.flags == MAA_WS_SAMPLE_REUSED);
+}
+
 struct LateInterruption : Fixture {
     std::shared_ptr<CaptureOperation> bound;
     bool armed = false, cancel = false;
@@ -353,6 +456,47 @@ int main(int argc, char** argv) {
             manager.inactive();
             CHECK(!manager.connect() && manager.last_error().code == MAA_WS_INVALID_STATE);
             CHECK(cleanup_reports == 1);
+            return 0;
+        }
+        if (argc == 2 && !std::strcmp(argv[1], "direct-policy")) {
+            direct_policy();
+            return 0;
+        }
+        if (argc == 3 && (!std::strcmp(argv[1], "commit-idle-strict") || !std::strcmp(argv[1], "commit-idle-cache"))) {
+            const auto target = CaptureTarget::pipewire(-1, std::stoul(argv[2]));
+            ScreencapMgr manager({target, Method_PipeWire});
+            auto unit = std::make_shared<LateCommit>(target, !std::strcmp(argv[1], "commit-idle-cache"));
+            ScreencapMgrTestAccess::attach(manager, unit);
+            CHECK(manager.connect());
+            unit->armed = true;
+            CHECK(!manager.screencap() && manager.last_error().code == MAA_WS_LAYOUT_CHANGED);
+            CHECK(!manager.screencap() && manager.last_error().code == MAA_WS_TIMEOUT);
+            return 0;
+        }
+        if (argc == 3 && (!std::strcmp(argv[1], "connect-publish-strict") || !std::strcmp(argv[1], "connect-publish-cache"))) {
+            auto target = CaptureTarget::pipewire(-1, std::stoul(argv[2]));
+            ScreencapMgr manager({target, Method_PipeWire});
+            ScreencapMgrTestAccess::attach(manager, std::make_shared<LateFormat>(target, !std::strcmp(argv[1], "connect-publish-cache")));
+            CHECK(!manager.connect());
+            const auto& error = manager.last_error();
+            std::fprintf(stderr, "connect publish error=%u stage=%u\n", error.code, error.stage);
+            CHECK(error.code == MAA_WS_LAYOUT_CHANGED && error.stage == MAA_WS_STAGE_CONNECT);
+            return 0;
+        }
+        if (argc == 3 && (!std::strcmp(argv[1], "publish-strict") || !std::strcmp(argv[1], "publish-cache"))) {
+            LateFormat unit(CaptureTarget::pipewire(-1, std::stoul(argv[2])), !std::strcmp(argv[1], "publish-cache"));
+            const auto frame = unit.screencap();
+            std::fprintf(stderr, "late format: returned=%d error=%u\n", int(bool(frame)), unit.last_error().code);
+            CHECK(!frame && unit.last_error().code == MAA_WS_LAYOUT_CHANGED);
+            auto start = capture_clock_ns();
+            CHECK(!unit.screencap());
+            std::fprintf(stderr, "idle after late format: error=%u message=%s\n", unit.last_error().code, unit.last_error().message);
+            CHECK(capture_clock_ns() - start >= 2'500'000'000ULL);
+            CHECK(unit.last_error().code == MAA_WS_TIMEOUT);
+            auto* command = std::fopen("feed", "w");
+            CHECK(command && !std::fclose(command));
+            auto fresh = unit.screencap();
+            CHECK(fresh && fresh->sample.flags == MAA_WS_SAMPLE_NEW);
             return 0;
         }
         if (argc == 3 && !std::strcmp(argv[1], "conversion-format")) {

@@ -57,7 +57,7 @@ MWS_NS_BEGIN
 class PipeWireScreencap : public TargetScreencapBase
 {
 public:
-    explicit PipeWireScreencap(CaptureTarget target);
+    explicit PipeWireScreencap(CaptureTarget target, bool cache_timeout = false);
     ~PipeWireScreencap() override;
 
     PipeWireScreencap(const PipeWireScreencap&) = delete;
@@ -186,7 +186,6 @@ private:
 
     // Capture thread only. Manager retains at most the latest published sample.
     uint64_t published_generation_ = 0;
-    int frame_timeout_count_ = 0;
 };
 
 MWS_NS_END

@@ -20,7 +20,8 @@ from diagnostics import bounded_log
 # Raw ABI constants: the generated ctypes module only exports layouts.
 TARGET_PIPEWIRE, PLATFORM_LINUX, SCOPE_SOURCE = 3, 4, 4
 METHOD_PIPEWIRE = 1 << 6
-POLICY_FRESH_ONLY, POLICY_DIAGNOSTICS = 8, 16
+POLICY_FRESH_ONLY, POLICY_DIAGNOSTICS, POLICY_CACHE = 8, 16, 32
+TIMEOUT = 11
 NEW, REUSED, CONNECT_PENDING = 1, 2, 4
 LAYOUT_CHANGED, TARGET_CHANGED, CAPTURE_FAILED = 8, 9, 13
 SOURCE_MISMATCH = 7
@@ -93,7 +94,7 @@ class Scenario:
         (self.directory / "graph.json").write_text(json.dumps(summary, indent=2))
         return graph
 
-    def setup(self, fresh=False, age=0, timeout=0, wrong_order=False, fd_case=None, identity_case=None):
+    def setup(self, fresh=False, age=0, timeout=0, wrong_order=False, fd_case=None, identity_case=None, cache=False):
         self.daemon = self.start("pipewire", ["pipewire"])
         wait_until(lambda: self.alive(self.daemon) and (self.directory / "pipewire-0").is_socket(),
                    "private PipeWire socket")
@@ -124,6 +125,8 @@ class Scenario:
         target.node_id, target.pipewire_fd = self.node, -1
         options.methods = METHOD_PIPEWIRE
         options.policy.flags = POLICY_DIAGNOSTICS | (POLICY_FRESH_ONLY if fresh else 0)
+        if cache:
+            options.policy.flags |= POLICY_CACHE
         options.policy.max_sample_age_ns = age
         options.policy.capture_timeout_ns = timeout
         if identity_case:
@@ -376,6 +379,175 @@ def interruption(s, cancel):
     assert result["elapsed"] < 2.5, result
 
 
+def invalidation_then_idle(s, event):
+    first = s.capture()
+    success(first)
+    pending = s.async_capture()
+    if event == 'pause':
+        paused, resumed = lib.mws_test_pw_pauses(), lib.mws_test_pw_resumes()
+        (s.directory / 'phase1').touch()
+        wait_until(lambda: lib.mws_test_pw_pauses() > paused, 'pause during wait')
+        (s.directory / 'phase2').touch()
+        wait_until(lambda: lib.mws_test_pw_resumes() > resumed and s.active_link(), 'restored route')
+    else:
+        s.event(event)
+    failure(s.finish_capture(pending), (LAYOUT_CHANGED,))
+    idle = s.capture()
+    failure(idle, (TIMEOUT,))
+    assert idle['elapsed'] >= 2.5 and s.active_link()
+    recovery(s, first, (96, 54) if event == 'resize' else (64, 48), 'RGBA' if event == 'switch' else 'BGRA')
+
+
+def no_first(s):
+    (s.directory / 'hold-first').touch()
+    error = _new(F.MaaWSError)
+    s.manager = lib.MaaWSManagerCreate(C.byref(s.identity_options), C.byref(error))
+    assert s.manager, (error.code, error.message)
+    results = start_first_wait(s)
+    s.worker.join(8)
+    assert results == [False], results
+    assert lib.MaaWSManagerGetLastError(s.manager, C.byref(error))
+    assert (error.code, error.stage) == (TIMEOUT, 3), s.error()
+    assert not any(line.startswith('TX ') for line in s.lines())
+    failure(s.capture(), (2,))
+    s.feed()
+    assert lib.MaaWSManagerConnect(s.manager), s.error()
+    print('reconnected:', s.verify_link(), flush=True)
+    first = s.capture()
+    success(first)
+    assert first['flags'] == NEW | CONNECT_PENDING
+
+
+def start_first_wait(s):
+    waits, formats = lib.mws_test_pw_waits(), lib.mws_test_pw_formats()
+    results = []
+    s.worker = threading.Thread(target=lambda: results.append(lib.MaaWSManagerConnect(s.manager)), daemon=True)
+    s.worker.start()
+    wait_until(lambda: lib.mws_test_pw_waits() > waits, 'native first frame wait', timeout=2.5)
+    assert lib.mws_test_pw_formats() > formats
+    print('waiting for first frame:', s.verify_link(), flush=True)
+    wait_until(lambda: any(line.strip() == 'state=streaming' for line in s.lines()), 'producer streaming')
+    assert s.worker.is_alive()
+    return results
+
+
+def first_invalidated(s):
+    (s.directory / 'hold-first').touch()
+    error = _new(F.MaaWSError)
+    s.manager = lib.MaaWSManagerCreate(C.byref(s.identity_options), C.byref(error))
+    assert s.manager, (error.code, error.message)
+    results = start_first_wait(s)
+    (s.directory / 'switch').touch()
+    s.worker.join(8)
+    assert results == [False]
+    assert lib.MaaWSManagerGetLastError(s.manager, C.byref(error))
+    print('first invalidated', error.code, error.stage)
+    assert (error.code, error.stage) == (LAYOUT_CHANGED, 3)
+
+
+def wrong_policy(s):
+    options = s.identity_options
+    error = _new(F.MaaWSError)
+    for target, methods in ((TARGET_PIPEWIRE, 1), (5, 0)):
+        options.methods = methods
+        options.target.type = target
+        if target == 5:
+            options.target.node_id = options.target.pipewire_fd = 0
+            options.target.source_key = b'custom'
+        s.manager = lib.MaaWSManagerCreate(C.byref(options), C.byref(error))
+        assert not s.manager and (error.code, error.stage) == (3, 1), (error.code, error.message)
+
+
+def fresh_consumed(s):
+    pending = s.async_capture()
+    (s.directory / 'send2').touch()
+    first = s.finish_capture(pending)
+    success(first)
+    assert first['flags'] == NEW and first['seq'] == 2
+    silent = s.finish_capture(s.async_capture())
+    failure(silent, (STALE,))
+    assert silent['elapsed'] >= 2.5
+    assert [line for line in s.lines() if line.startswith('TX ')] == ['TX 1', 'TX 2']
+    recovery(s, first)
+
+
+def fresh_age(s):
+    # A NEW sample taken during this operation satisfies fresh_only, but its
+    # original library timestamp includes the time spent waiting for pixels.
+    pending = s.async_capture()
+    time.sleep(0.35)
+    (s.directory / 'send2').touch()
+    result = s.finish_capture(pending)
+    failure(result, (STALE,))
+    assert 0.3 <= result['elapsed'] < 2.5 and 'TX 2' in s.lines()
+    s.feed()
+    fresh = s.capture()
+    success(fresh)
+    assert fresh['flags'] == NEW and fresh['seq'] > 2
+
+
+def strict_silence(s, fresh):
+    if not fresh:
+        success(s.capture())
+    failure(s.capture(), (TIMEOUT,))
+    recovery(s, dict(sample_id=1, seq=1))
+
+
+def python_cache(s, cache):
+    import socket
+    from maa_capture import CaptureOptions, CapturePolicy, Manager, PipeWireTarget, runtime_info
+    assert runtime_info().features & 4096
+    with socket.socket(socket.AF_UNIX) as peer:
+        peer.connect(str(s.directory / 'pipewire-0'))
+        options = CaptureOptions(target=PipeWireTarget(peer.fileno(), s.node),
+                                 policy=CapturePolicy(pipewire_cache=cache))
+        # The graph observer uses s.env, captured before changing the client's remote.
+        os.environ['PIPEWIRE_REMOTE'] = 'no-fallback-daemon'
+        with Manager(options) as manager:
+            assert manager.connect(), manager.last_error()
+            print('FD-only:', s.verify_link(), flush=True)
+            first = manager.screencap()
+            assert first and first.sample.flags == NEW | CONNECT_PENDING
+            replay = manager.screencap()
+            if not cache:
+                assert replay is None and manager.last_error().code == TIMEOUT
+                return
+            assert replay and replay.image == first.image and replay.sample.flags == REUSED
+            assert replay.sample.sample_id == first.sample.sample_id
+            assert replay.sample.session_id == first.sample.session_id
+            assert replay.sample.sampled_at_ns == first.sample.sampled_at_ns
+            assert replay.source.frame_id == first.source.frame_id + 1
+            assert replay.sample.delivered_at_ns > first.sample.delivered_at_ns
+
+
+def cached_consecutive(s):
+    assert lib.MaaWSGetApiFeatures() & 4096
+    first = s.capture()
+    success(first)
+    assert first['flags'] == NEW | CONNECT_PENDING
+    previous = first
+    for _ in range(4):
+        replay = s.capture()
+        reused(first, replay)
+        assert replay['elapsed'] >= 2.5
+        assert replay['frame_id'] == previous['frame_id'] + 1
+        assert replay['delivered'] > previous['delivered']
+        previous = replay
+    recovery(s, first)
+
+
+def strict_consecutive(s):
+    first = s.capture()
+    success(first)
+    assert first['flags'] == NEW | CONNECT_PENDING
+    results = [s.capture() for _ in range(4)]
+    for result in results:
+        failure(result, (TIMEOUT,))
+        assert result['elapsed'] >= 2.5
+    recovery(s, first)
+
+
+# Baseline only: the pre-D01 contract is still callable with the old library.
 def consecutive(s):
     first = s.capture()
     success(first)
@@ -1032,7 +1204,7 @@ def scenarios():
         yield 'override-' + case, target_override, (case,), {'identity_case': True}
     for mode, kwargs in (("normal", {}), ("fresh", {"fresh": True}),
                          ("age", {"age": 4_000_000_000}), ("short", {"age": 1_000_000_000})):
-        yield mode, silence, (mode,), kwargs
+        yield mode, silence, (mode,), dict(kwargs, cache=True)
     for event in ("switch", "resize", "remove", "server"):
         for phase in ("before-request", "waiting", "first-pending"):
             yield event + "-" + phase, transition, (event, phase), {}
@@ -1041,11 +1213,11 @@ def scenarios():
     yield "format-cycle", cycle, (), {}
     yield "deadline", interruption, (False,), {"timeout": 200_000_000}
     yield "cancel", interruption, (True,), {}
-    yield "consecutive", consecutive, (), {}
+    yield "strict-consecutive", strict_consecutive, (), {}
     yield 'identity-dual-failure', dual_feed_failure, (), {'identity_case': True}
     yield 'identity-same-number', same_number, (), {'identity_case': True}
     for case in ('extra-waiting', 'extra-pending', 'extra-cached', 'extra-removed', 'replaced', 'relinked'):
-        yield 'route-' + case, external_route, (case,), {}
+        yield 'route-' + case, external_route, (case,), {'cache': case == 'extra-cached'}
     yield 'route-queued', queued_route_frame, (False,), {}
     yield 'route-flush-failure', queued_route_frame, (True,), {}
     for case in ('invalid', 'missing', 'missing-fd', 'same', 'replacement', 'first-timeout', 'restart', 'dual'):
@@ -1086,6 +1258,35 @@ def supervise(name, directory):
         raise RuntimeError(f"{name} exited {status}")
 
 
+policy_cases = {
+    **{name: (stream_fault, (name,), {'identity_case': True}) for name in ('publish-strict', 'publish-cache', 'connect-publish-strict', 'connect-publish-cache',
+                                                                       'commit-idle-strict', 'commit-idle-cache')},
+    **{f'{mode}-{event}-idle': (invalidation_then_idle, (event,), {'cache': mode == 'cache'})
+       for mode in ('strict', 'cache') for event in ('switch', 'resize', 'pause')},
+    'first-invalidated': (first_invalidated, (), {'identity_case': True}),
+    'fresh-consumed': (fresh_consumed, (), {'cache': True, 'fresh': True}),
+    'fresh-consumed-age': (fresh_consumed, (), {'cache': True, 'fresh': True, 'age': 8_000_000_000}),
+    'cache-cycle': (cycle, (), {'cache': True}),
+    **{f'{mode}-age-new': (fresh_age, (), {'cache': mode == 'cache', 'fresh': True, 'age': 200_000_000})
+       for mode in ('strict', 'cache')},
+    'python-cache': (python_cache, (True,), {'identity_case': True}),
+    'python-strict': (python_cache, (False,), {'identity_case': True}),
+    'cached-consecutive': (cached_consecutive, (), {'cache': True}),
+    'strict-first': (no_first, (), {'identity_case': True}),
+    'cache-first': (no_first, (), {'identity_case': True, 'cache': True}),
+    'cache-wrong': (wrong_policy, (), {'identity_case': True, 'cache': True}),
+    'strict-fresh': (strict_silence, (True,), {'fresh': True}),
+    'strict-age': (strict_silence, (False,), {'age': 1_000_000_000}),
+    'cache-fresh-age': (silence, ('fresh',), {'cache': True, 'fresh': True, 'age': 8_000_000_000}),
+    'cache-age-valid': (silence, ('normal',), {'cache': True, 'age': 8_000_000_000}),
+    'cache-deadline': (interruption, (False,), {'cache': True, 'timeout': 200_000_000}),
+    'cache-cancel': (interruption, (True,), {'cache': True}),
+    'cache-switch': (transition, ('switch', 'before-request'), {'cache': True}),
+    'cache-remove': (transition, ('remove', 'first-pending'), {'cache': True}),
+    'cache-disconnect': (transition, ('server', 'waiting'), {'cache': True}),
+    'cache-reconnect': (lifecycle, (), {'cache': True}),
+}
+
 # Additional lifecycle checks run independently of the frozen protocol inventory.
 lifecycle_cases = {
     'lifecycle': (lifecycle, (), {}),
@@ -1093,6 +1294,10 @@ lifecycle_cases = {
     'lifecycle-cancel': (cancel_release, (), {}),
     'lifecycle-grant': (grant_release, (), {'identity_case': True}),
 }
+if sys.argv[1:] == ['--list-policy']:
+    print(*policy_cases, sep='\n')
+    sys.exit(0)
+
 if sys.argv[1:] == ['--list-lifecycle']:
     print(*lifecycle_cases, sep='\n')
     sys.exit(0)
@@ -1102,6 +1307,13 @@ if sys.argv[1:] == ["--list-scenarios"]:
         print(name)
     sys.exit(0)
 
+
+selected_cases = []
+if len(sys.argv) > 4 and sys.argv[4] == '--only':
+    selected_cases = sys.argv[5:]
+    if not selected_cases or len(set(selected_cases)) != len(selected_cases) or os.environ.get('MWS_PW_REPORT'):
+        raise SystemExit('--only requires unique names and no CI report directory')
+    del sys.argv[4:]
 
 if not __debug__:
     raise SystemExit("protocol checks require assertions")
@@ -1127,7 +1339,10 @@ if len(sys.argv) == 6:
     limit = 4 * 1024 * 1024
     resource.setrlimit(resource.RLIMIT_FSIZE, (limit if soft == resource.RLIM_INFINITY else min(soft, limit), hard))
     name = sys.argv[4]
-    body, args, kwargs = (cases | lifecycle_cases)[name]
+    if name == 'consecutive':  # Direct baseline probe only, never run against D01 in CI.
+        body, args, kwargs = consecutive, (), {}
+    else:
+        body, args, kwargs = (cases | lifecycle_cases | policy_cases)[name]
     lib = _loader.load()
     assert lib.MaaWSGetAbiVersion() == 4
     assert lib.MaaWSManagerGetAvailableMethods() & METHOD_PIPEWIRE
@@ -1151,23 +1366,24 @@ else:
         report.mkdir(parents=True, exist_ok=True)
         (report / "runtime.txt").write_text(str(root))
     print("Protocol logs:", root, flush=True)
+    if selected_cases:
+        for name in selected_cases:
+            if name not in cases | lifecycle_cases | policy_cases and name != 'consecutive':
+                raise SystemExit(f'Unknown scenario: {name}')
+            supervise(name, root / name)
+            print('VERIFIED', name, flush=True)
+        sys.exit(0)
     assert len(cases) == 68, "unexpected protocol scenario count"
-    for name in cases:
-        if os.environ.get("MWS_PW_REPORT"):
-            (report / "current.txt").write_text(name)
-        print("SCENARIO", name, flush=True)
-        supervise(name, root / name)
-        if os.environ.get("MWS_PW_REPORT"):
-            with (report / "passed.txt").open("a") as passed:
-                print(name, file=passed)
-        print("PASSED", name, flush=True)
-    for name in lifecycle_cases:
-        if os.environ.get("MWS_PW_REPORT"):
-            (report / "current.txt").write_text(name)
-        print('LIFECYCLE', name, flush=True)
-        supervise(name, root / name)
-        if os.environ.get("MWS_PW_REPORT"):
-            with (report / "lifecycle.txt").open("a") as passed:
-                print(name, file=passed)
-        print('VERIFIED', name, flush=True)
+    for group, scenarios_to_run, filename in (('SCENARIO', cases, 'passed.txt'),
+                                               ('LIFECYCLE', lifecycle_cases, 'lifecycle.txt'),
+                                               ('POLICY', policy_cases, 'policy.txt')):
+        for name in scenarios_to_run:
+            if os.environ.get('MWS_PW_REPORT'):
+                (report / 'current.txt').write_text(name)
+            print(group, name, flush=True)
+            supervise(name, root / name)
+            if os.environ.get('MWS_PW_REPORT'):
+                with (report / filename).open('a') as passed:
+                    print(name, file=passed)
+            print('PASSED' if group == 'SCENARIO' else 'VERIFIED', name, flush=True)
     print("All PipeWire protocol scenarios passed", flush=True)

@@ -94,6 +94,12 @@ public class CallbackTests {
             System.out.println("Java ABI 4 layout tests passed: " + checks + " checks");
             return;
         }
+        var cache = new MaaCapture.CapturePolicy(MaaCapture.POLICY_PIPEWIRE_CACHE);
+        try (var ignored = new MaaCapture.Manager(new MaaCapture.CaptureOptions(MaaCapture.customTarget("test", 8), 0, cache))) {
+            throw new AssertionError("unadvertised PipeWire cache accepted");
+        } catch (UnsupportedOperationException e) {
+            check(e.getMessage().contains("PipeWire"), "PipeWire cache explicitly rejected");
+        }
         callbackErrors();
         lifetimes();
         System.out.println("Java callback tests passed: " + checks + " checks");

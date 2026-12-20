@@ -43,6 +43,10 @@ class TestProgram {
         int stopped=0;
         bool rejected=false;try{using var invalid=new Manager(new CaptureOptions(CaptureTarget.Custom("test"),Policy:new CapturePolicy(CapturePolicyFlags.FramePoolCache)));}catch(NotSupportedException){rejected=true;}catch(InvalidOperationException){rejected=true;}
         if(!rejected)return 4;
+        try {
+            using var invalid=new Manager(new CaptureOptions(CaptureTarget.Custom("test"),Policy:new CapturePolicy(CapturePolicyFlags.PipeWireCache)));
+            throw new Exception("Unadvertised PipeWire cache accepted");
+        } catch(NotSupportedException e) when(e.Message.Contains("PipeWire")) {}
         using var m=new Manager(new CaptureOptions(CaptureTarget.Custom("test")));
         var source=Abi.New<MaaWSFrameInfo>();source.target_type=5;source.scope=8;source.source_key=Abi.Text("test",512);
         if(!m.RegisterCustomUnit("test",()=>new CaptureFrame(new byte[]{10,20,30,255},1,1,4,4,source),()=>++stopped)||!m.Connect())return 1;
