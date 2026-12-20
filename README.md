@@ -5,7 +5,7 @@
 
 - Windows：严格按显示器设备 key 捕获；支持窗口 GDI、FramePool、DXGI 裁剪、PrintWindow、ScreenDC。
 - macOS 14+：ScreenCaptureKit 显示器/窗口捕获，按过滤器的 point/pixel 比例请求原生网格。
-- Linux：支持已编入的 Wlr 会话输出；PipeWire 在 ABI 4 会话和缓存迁移完成前暂不可用；稳定显示器身份查询返回不支持。
+- Linux：支持已编入的 Wlr 会话输出；PipeWire 仅供隔离回归，不编入正式 SDK；稳定显示器身份查询返回不支持。
 - C++、Python 提供完整快照、能力、错误及帧接口；其余绑定当前声明 Windows x64 的基本目标、回调、取帧和关闭接口。
 
 ```python

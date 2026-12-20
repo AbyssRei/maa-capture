@@ -27,7 +27,7 @@
 | Rust | `Manager::new(CaptureOptions::new(target))?` |
 | Go | `NewManager(CaptureOptions{Target: target})` |
 
-六语言绑定统一通过 `MaaWSManagerCreate` 传递嵌入配置的策略，旧创建入口和独立高级策略结构已删除。FramePool/DXGI 的原生时间已保留；新增的遮罩字段当前为未知。PipeWire、显式 PipeWire 缓存和严格原生年龄限制暂不可用。参见[集成契约](../docs/INTEGRATION.md)。
+六语言绑定统一通过 `MaaWSManagerCreate` 传递嵌入配置的策略，旧创建入口和独立高级策略结构已删除。FramePool/DXGI 的原生时间已保留；新增的遮罩字段当前为未知。正式 SDK 不提供 PipeWire、显式 PipeWire 缓存和严格原生年龄限制。仅 Linux 隔离库支持 PipeWire 默认严格等待和显式缓存，可用 C/C++ 或 Python 验证；其余五种绑定的支持范围仍是 Windows x64，缺少能力时明确拒绝，不将策略字段视为 Linux 支持。参见[集成契约](../docs/INTEGRATION.md)。
 取消句柄独立于 Manager，须按对应绑定的 close/Dispose/AutoCloseable/Drop 契约释放。
 
 ### 自定义 provider 的生命周期和错误

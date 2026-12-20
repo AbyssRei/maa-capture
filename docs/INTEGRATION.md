@@ -3,7 +3,7 @@
 C ABI 和 SOVERSION 为 4。绑定先通过 `MaaWSGetAbiVersion` 拒绝错代库，软件版本暂保持 3.0.0。仅使用 `MaaWSManagerCreate`，不得回退到旧入口。
 
 管理器创建时必须提交一个带标签的 CaptureTarget。monitor 使用设备 key，window 使用
-平台和 HWND/CGWindowID，可附进程 ID；Wlr 使用会话配置，PipeWire 在 D01/D02 完成前暂不可用，
+平台和 HWND/CGWindowID，可附进程 ID；Wlr 使用会话配置，PipeWire 仅供隔离测试，
 custom 使用 provider key 和范围声明。创建后目标与方法配置不可变，更换来源须重建。
 
 methods=0 由目标范围和编译能力派生候选。显式选择先逐位验证；
@@ -97,9 +97,11 @@ ABI 4 的 `MaaWSFrameSampleInfo` 保留 `native_sampled_at_ns`（u64）、`nativ
 `FRAME_FRESHNESS`、`DEADLINES`、`CANCELLATION` 功能位判断能力。缺能力明确拒绝，不静默降级。
 
 高级策略的 flags 为 `FRAMEPOOL_CACHE=1`、`DXGI_CACHE=2`、`STRICT_BACKGROUND=4`、
-`FRESH_ONLY=8`、`DIAGNOSTICS=16`、`PIPEWIRE_CACHE=32`。当前不提供 `MAA_WS_FEATURE_PIPEWIRE_CACHE` 或 `MAA_WS_FEATURE_NATIVE_SAMPLE_AGE`，请求 PipeWire 缓存或非零 `max_native_sample_age_ns` 返回 `UNSUPPORTED_OPTION`，不静默忽略。新鲜度和时限字段单位为单调纳秒，零表示不设限。
+`FRESH_ONLY=8`、`DIAGNOSTICS=16`、`PIPEWIRE_CACHE=32`。正式 SDK 不提供 `MAA_WS_FEATURE_PIPEWIRE_CACHE` 或 `MAA_WS_FEATURE_NATIVE_SAMPLE_AGE`，请求 PipeWire 缓存或非零 `max_native_sample_age_ns` 返回 `UNSUPPORTED_OPTION`，不静默忽略。新鲜度和时限字段单位为单调纳秒，零表示不设限。
 所有配置创建后不可变。
 
+- 仅 Linux 隔离库报告 `MAA_WS_FEATURE_PIPEWIRE_CACHE`（4096），策略位 32 仅适用于 PipeWire 目标及匹配的方法。默认零策略既不留回放副本也不回放。连接无首帧时普通等待到期为 `TIMEOUT`；已连接后无更新同样返回 `TIMEOUT`，不因次数升级为失败。有效暂存首帧标为 `NEW | CONNECT_PENDING`，不是回放。
+- 只有普通无更新到期才可考虑显式缓存；同会话、格式代次和来源路由必须仍然有效。回放标 `REUSED`，保留像素、`sample_id`、`session_id`、`timestamp_ns`、`sampled_at_ns`、原生时间及其时钟域（PipeWire 为 0/UNKNOWN），仅更新 `frame_id` 和 `delivered_at_ns`。候选违反新鲜度或年龄返回 `STALE_FRAME`；未启用缓存且没有新帧则为 `TIMEOUT`。取消、总期限、停用、断连、来源或格式失效均不回放。
 - DXGI 缓存仅在 `DXGI_ERROR_WAIT_TIMEOUT` 的无更新路径复用；access lost、权限、设备、输出/布局/窗口裁剪变化均不能回退。全输出或窗口裁剪都保留原采样元数据及本会话来源。默认 DXGI 仍在无更新时超时。
 - 严格后台在构造/试用之前过滤可能激活的 ScreenDC 与 DXGI 窗口方式，不通过“抢焦点再切回”实现。固定不合规方式明确失败；组合只在原授权集合中筛选。FramePool/PrintWindow 的最终最小化恢复使用不激活方式。同一输出的 DXGI 实例仍受系统 duplication 限制，不共享其他 Manager 的像素缓存。
 - `MaaWSGetMethodBehavior` 独立报告 `NO_ACTIVATE`、`MAY_ACTIVATE`、`PSEUDO_MINIMIZE`、`COOPERATIVE_WAIT`、`UNCANCELLABLE_CALLS`。行为声明不代替编译可用性、来源范围或运行时连接验证；未知行为不是“不激活”承诺。当前严格后台只承诺本库不主动激活 Windows 目标，用户/目标自身的激活不在保证内。

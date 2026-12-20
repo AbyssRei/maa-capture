@@ -24,10 +24,11 @@ cmake --build build-pw --parallel
 ctest --test-dir build-pw -L pipewire --output-on-failure
 ```
 
-`-L pipewire` 运行 27 个确定性入口（7 个状态测试、9 个 FD 测试、11 个路由测试）和 1 个真实协议入口。用 `ctest --test-dir build-pw -V` 查看全部测试、临时目录和交付记录。不要禁用 Python 断言。
+`-L pipewire` 运行 29 个确定性入口（8 个状态测试、9 个 FD 测试、12 个路由测试）和 1 个真实协议入口。用 `ctest --test-dir build-pw -V` 查看全部测试、临时目录和交付记录。不要禁用 Python 断言。
 
 - `pipewire_state`：格式失效、缓存像素隔离及解绑后复验。
 - `pipewire_commit_cancel`、`pipewire_commit_deadline`：最终复验期间取消或超期，要求停用一次且可重连。
+- `pipewire_commit_direct-policy`：直接 C++ 新帧及回放在最终复验时取消、超期、超龄，以及复验旧样本不破坏新缓存。
 - `pipewire_commit_format`、`pipewire_commit_choice`：SPA 色彩参数、modifier 及固定值与候选值的区分。
 - `pipewire_commit_identity`：同号不同 serial、服务实例变化、额外输入、错误链接、路由暂停恢复后的旧帧拒绝，以及 serial 解析边界。
 - `pipewire_commit_early_link`：接收端编号尚未就绪时暂存链接端点，不允许交付；编号确认后忽略无关或已移除链接，拒绝指向本端的错误来源。
@@ -66,15 +67,15 @@ ID-R04：已活动的路由发生可恢复失效（例如暂停）时先禁止�
 
 Link ERROR、已确认的来源冲突等直接终止当前路由，不进入上述恢复刷新流程；冲突消失也不能让该路由重新交付。捕获期间刷新、回收或队列查询失败同样终止该路由，但不等于资源释放失败：后续释放成功时，普通 daemon 可显式 `connect` 重新解析原目标、建立新连接。若回滚、解绑或资源释放本身失败，则按[清理契约](INTEGRATION.md)另记诊断并禁止复用 Manager，须销毁重建。非负 FD 的一次性授权不因这一区分而恢复。
 
-身份保证从库首次解析开始，不追溯此前的编号复用。cookie 不是授权凭据；仅验证当前连接可见的直接链接，不跟踪中间处理节点。受限 Portal 中证据不足时不交付，仍需实机验收。链接确认前到达的帧会被丢弃，若来源不再供帧则可能超时。普通 daemon 停用时仍保留原生资源，下一次连接才重新解析，完整停用留至 D02-2。
+身份保证从库首次解析开始，不追溯此前的编号复用。cookie 不是授权凭据；仅验证当前连接可见的直接链接，不跟踪中间处理节点。受限 Portal 中证据不足时不交付，仍需实机验收。链接确认前到达的帧会被丢弃，若来源不再供帧则可能超时。普通 daemon 停用时结束会话并释放流，下一次连接重新解析且会话代次推进。
 
-隔离库保留最多三次连续超时回放，不代表正式 SDK 的默认策略。基线、逐像素负例、重协商实验与后续验收边界见[第 1 批验证记录](BATCH_1_PIPEWIRE_VALIDATION.md)。
+隔离库默认严格等待；显式缓存才允许回放，不再按静默次数推断断流。`strict-consecutive` 验证连续四次超时，`cached-consecutive` 验证连续四次回放；`consecutive` 仅供旧库基线对照。基线、逐像素负例、重协商实验与后续验收边界见[第 1 批验证记录](BATCH_1_PIPEWIRE_VALIDATION.md)。
 
 ### PipeWire CI 与失败诊断
 
 [主工作流](../.github/workflows/build.yml)中的 `pipewire-regression` 在 `ubuntu-26.04` 独立 runner 上与三平台构建并行，限时 15 分钟。只构建隔离库、状态测试、FD 所有权测试、路由测试与生产者，不安装到 SDK，不参与制品聚合。该任务失败会阻止 Release 和 PyPI，不阻塞其他构建及 wheel 验证，不在 macOS 自动重试范围内。
 
-[验收脚本](../scripts/pipewire-ci.py)核对 CTest 名单、两份 JUnit 和 68 个场景的完成名单；缺项、重复、额外项目或跳过均不能通过。验收名单与执行器有意独立维护：`--list-scenarios` 只枚举，不加载原生库或启动媒体实例；新增场景须同步更新双方。先核对原始 JUnit 中的全部用例和汇总，再逐项确认执行状态，不能过滤失败项后再比较。CTest 汇总必须包含与用例数一致的 `tests` 和值为零的 `failures`、`disabled`、`skipped`；`errors` 可省略，出现时必须为零。每个场景独立进程组，使用短路径私有 socket；通过进程身份、策略元数据和活动链接核实连接。隔离库的测试接口记录原生等待、格式变化、断连、路由及缓冲注册事件，并仅在指定场景注入转换前暂停、延迟出队和刷新失败；正式库不导出这些符号。单场景上限 35 秒，协议入口上限 180 秒；不在取图仍运行时销毁 Manager。
+[验收脚本](../scripts/pipewire-ci.py)核对 CTest 名单、两份 JUnit 和 68 个主场景、4 个生命周期场景和 34 个策略场景的独立完成名单；缺项、重复、额外项目或跳过均不能通过。验收名单与执行器有意独立维护：`--list-scenarios`、`--list-lifecycle`、`--list-policy` 只枚举，不加载原生库或启动媒体实例；新增场景须同步更新双方。先核对原始 JUnit 中的全部用例和汇总，再逐项确认执行状态，不能过滤失败项后再比较。CTest 汇总必须包含与用例数一致的 `tests` 和值为零的 `failures`、`disabled`、`skipped`；`errors` 可省略，出现时必须为零。每个场景独立进程组，使用短路径私有 socket；通过进程身份、策略元数据和活动链接核实连接。隔离库的测试接口记录原生等待、格式变化、断连、路由及缓冲注册事件，并仅在指定场景注入转换前暂停、延迟出队和刷新失败；正式库不导出这些符号。指定场景复跑时在三个路径参数后追加 `--only 场景名...`，复用正式监督器的环境清理、私有目录与进程组，不允许同时设置 `MWS_PW_REPORT`，不计入全量验收。单场景上限 35 秒，协议入口上限 300 秒；不在取图仍运行时销毁 Manager。
 
 本地复跑 CI 的检查步骤时使用新目录，先完成上面的配置和构建。以下命令从仓库根目录执行：
 
@@ -89,7 +90,7 @@ python3 -I scripts/pipewire-ci.py protocol
 python3 -I scripts/pipewire-ci.py summary
 ```
 
-失败时先查看 Actions 摘要中的首个未完成场景，再查看 `pipewire-diagnostics-<run_id>-<attempt>`（保留 7 天）。诊断包含已产生的构建和测试日志、JUnit、失败场景的进程日志与精简图快照，不收集整个运行目录、环境变量或帧数据。场景控制文件损坏时，摘要提示读取异常；无法确认失败场景或运行目录时跳过场景专属文件，仍收集独立的构建日志、测试日志和 JUnit。此容错仅用于诊断，不放宽验收。`phase=setup`、`capture`、`cleanup` 分别标识准备、取帧及退出阶段。仅在检查通过后计入完成数。该任务不是 Portal、DMA-BUF 或桌面实机验收。
+失败时先查看 Actions 摘要中的首个未完成场景，再查看 `pipewire-diagnostics-<run_id>-<attempt>`（保留 7 天）。诊断包含已产生的构建和测试日志、JUnit、失败场景的进程日志与精简图快照，不收集整个运行目录、环境变量或帧数据。场景控制文件损坏时，摘要提示读取异常；任一组完成名单含重复、未知或跨组名称时，该组不作场景归因；无法确认失败场景或运行目录时跳过场景专属文件，仍收集独立的构建日志、测试日志和 JUnit。此容错仅用于诊断，不放宽验收。`phase=setup`、`capture`、`cleanup` 分别标识准备、取帧及退出阶段。仅在检查通过后计入完成数。该任务不是 Portal、DMA-BUF 或桌面实机验收。
 
 [离线回归](../tests/test_pipewire_ci.py)覆盖名单遗漏、重复、异常 JUnit、日志预算和符号链接过滤。失败时仅上传新建的 `upload` 白名单目录，不上传原始报告目录。场景控制台限 64 KiB，单个子进程文件写入限 4 MiB，生产者控制日志超过 64 KiB 直接失败，不截断后判断帧数。每份原始 JUnit 超过 8 MiB 则拒绝验收。诊断副本中单个进程日志限 1 MiB、图快照限 512 KiB、构建或测试日志和 JUnit 各限 4 MiB，文件内容合计不超过 16 MiB。截断时保留首尾并标记原始字节数；不完整 XML/JSON 另标 `.truncated.txt`。本机复验失败收集时，在新的报告目录完成测试后运行 `MWS_PW_FAILED=true python3 -BI scripts/pipewire-ci.py summary`。
 

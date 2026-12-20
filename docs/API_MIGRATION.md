@@ -7,11 +7,17 @@
 - 创建统一为 `MaaWSManagerCreate(&options, &error)`，删除 `MaaWSManagerCreateWithPolicy` 和 `MaaWSManagerCreateAdvanced`，公开 `MaaWS` 导出从 27 个变为 25 个。配置清零，设置配置、目标及错误结构的 `struct_size`；`options.policy` 是按值嵌入的 48 字节策略，没有自己的尺寸头。`MaaWSAdvancedCapturePolicy` 与 `MAA_WS_FEATURE_ADVANCED_POLICY` 退役。C++ 使用 `options.policy.flags` 等同名字段。
 - 六语言统一使用[单份 CaptureOptions](../bindings/README.md)。把顶层 FramePool 缓存参数移入策略；Rust 不再提供 `new_with_policy`，将策略写入 `CaptureOptions.policy` 后调用 `Manager::new`。
 - x64 配置从 832 增至 880 字节，采样结构从 56 增至 64 字节。旧尺寸必须拒绝。`protected_content_status` 为独立三态，`reserved` 和 `reserved2` 必须为零。`max_native_sample_age_ns` 与 `max_sample_age_ns` 分开，不得回退到库侧时间。
-- 当前仅切换接口。PipeWire 暂不编入；请求 PipeWire 缓存或非零原生年龄限制会失败。遮罩报告未启用，返回 UNKNOWN，不代表没有遮罩。不要把结构中有字段当作可用能力。详见[集成契约](INTEGRATION.md)。
+- 正式 SDK 仍不编入 PipeWire；请求 PipeWire 缓存或非零原生年龄限制会失败。遮罩报告未启用，返回 UNKNOWN，不代表没有遮罩。不要把结构中有字段当作可用能力。详见[集成契约](INTEGRATION.md)。
+
+### PipeWire 静态画面与显式缓存（仅隔离测试库）
+
+静态画面下现在可能收到新的 `MAA_WS_TIMEOUT`。旧隔离库默认回放至多三次，然后报告捕获失败；现在普通无更新每次均超时，不结束有效会话。调用方应处理超时并继续等待，或在可接受旧像素时先检查方法和 `MAA_WS_FEATURE_PIPEWIRE_CACHE`，再将 `MAA_WS_POLICY_PIPEWIRE_CACHE` 加到创建策略的 `flags`（Python：`CapturePolicy(pipewire_cache=True)`）。正式 SDK 不提供该能力，不要无条件打开。
+
+显式缓存仍先等新帧，不限制连续回放次数。要限制旧帧年龄，请设置 `max_sample_age_ns`；`fresh_only` 禁止回放。`REUSED` 不代表新取样，不能用交付时间判断像素年龄。操作总期限先到或取消时仍应处理 `DEADLINE_EXCEEDED` 或 `CANCELLED`，而不是按普通静默重试。详见[集成契约](INTEGRATION.md)。
 
 ### PipeWire 停用（仅隔离测试库）
 
-C/C++ 与六语言绑定沿用现有停用接口和采样类型。停用结束当前会话，不再只是暂停流；重复停用不重复释放，取图前必须重新连接。普通 daemon 同一 Manager 重连仍校验原来源，成功后 `session_id` 推进，不沿用上一会话的暂存帧或缓存。已交给调用方的独立帧仍可读。FD 授权是一次性的：停用后须用新授权创建新 Manager，原件由调用方管理，不应按进程级客户端是否消失判断流是否释放。Manager 操作仍须串行；跨线程中断使用取消句柄。清理失败后销毁并重建 Manager，不要重试旧授权。该变化没有启用正式 SDK 的 PipeWire，也没有切换无更新时的默认策略。
+C/C++ 与六语言绑定沿用现有停用接口和采样类型。停用结束当前会话，不再只是暂停流；重复停用不重复释放，取图前必须重新连接。普通 daemon 同一 Manager 重连仍校验原来源，成功后 `session_id` 推进，不沿用上一会话的暂存帧或缓存。已交给调用方的独立帧仍可读。FD 授权是一次性的：停用后须用新授权创建新 Manager，原件由调用方管理，不应按进程级客户端是否消失判断流是否释放。Manager 操作仍须串行；跨线程中断使用取消句柄。清理失败后销毁并重建 Manager，不要重试旧授权。此停用行为独立于是否开启缓存。
 
 ## 历史开发基线：C ABI 2 → 3（R06）
 

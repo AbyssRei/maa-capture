@@ -20,7 +20,7 @@ with Manager(CaptureOptions(target=MonitorTarget(items[0].monitor_key))) as capt
 
 `MonitorTarget` 必须来自设备 key；`WindowTarget(window_id, platform, process_id=0)`
 显式区分 Windows(1) 与 macOS(2)。Linux 使用
-`WlrTarget(socket_name="", output_index=0)`；当前不支持 PipeWire 目标。
+`WlrTarget(socket_name="", output_index=0)`；正式 SDK 不支持 PipeWire 目标。
 创建后更换来源需要关闭并新建管理器。methods=0 表示按目标自动选择，
 显式方法中任何不可用或跨范围位都会失败。
 
@@ -57,6 +57,6 @@ with Manager(CaptureOptions(target=CustomTarget("example"))) as manager:
 `--target monitor --key <key> --samples 5` 输出 JSON。
 原生捕获在子进程运行，`--timeout` 控制硬超时；
 仅显式指定 `--output`、`--image-output`、`--log-output` 时写文件。
-`CapturePolicy` 包含 FramePool/DXGI 缓存、严格后台、fresh-only、诊断以及库侧年龄和连接/取图/首帧超时（纳秒，0 不限制）。策略嵌入创建配置，不依赖旧高级策略功能位。`pipewire_cache`（标志 32）和 `max_native_sample_age_ns` 暂不可请求；PipeWire 目标也暂不可用。将来支持 Portal 时，调用方原 FD 仍由调用方持有并关闭，创建期间须保持有效。
+`CapturePolicy` 包含 FramePool/DXGI 缓存、严格后台、fresh-only、诊断以及库侧年龄和连接/取图/首帧超时（纳秒，0 不限制）。策略嵌入创建配置，不依赖旧高级策略功能位。正式 SDK 拒绝 `pipewire_cache`（标志 32）及 `max_native_sample_age_ns`。仅 Linux 隔离库可使用 `PipeWireTarget(fd=-1, node_id=...)` 或调用方已有的有效 FD；非负原件在创建期间须保持有效，由调用方关闭。默认静默超时 `screencap()` 返回 `None`，`last_error().code` 为 11；只有显式 `pipewire_cache=True` 才允许有效旧样本标记为 `REUSED` 后回放。
 
 `frame.sample.protected_content_status` 为 `ProtectedContentStatus` 三态：`UNKNOWN`、`NOT_REPORTED_MASKED`、`MASKED`；未知编码视为 UNKNOWN。功能位 4096、8192、16384 分别代表 PipeWire 缓存、保护内容状态、原生年龄；实际功能须查询运行时，不可仅凭 ABI 推断。
