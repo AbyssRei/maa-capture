@@ -36,6 +36,7 @@ public:
     bool validate_pending_frame(const CaptureFrame&) override;
 protected:
     void invalidate_session();
+    std::optional<CaptureFrame> sample_frame(bool defer_id);
     void invalidate_cache(const char* reason);
     bool validate_window_lifetime();
     virtual std::optional<Image> capture_image() = 0;

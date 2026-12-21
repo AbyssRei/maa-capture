@@ -1,6 +1,16 @@
-#include "maa-capture/ScreencapMgr.h"
+#include "CandidateMethods.hpp"
 #include <algorithm>
 #include <cstring>
+#if defined(_WIN32)
+#include "maa-capture/Windows/SafeWindows.hpp"
+#include "Windows/NativeSampleClock.hpp"
+
+uint64_t mws::detail::qpc_now_ns() noexcept {
+    LARGE_INTEGER ticks {}, frequency {};
+    if (!QueryPerformanceFrequency(&frequency) || !QueryPerformanceCounter(&ticks)) return 0;
+    return native_counter_to_ns(ticks.QuadPart, frequency.QuadPart);
+}
+#endif
 namespace mws {
 uint32_t current_platform() {
 #if defined(_WIN32)
@@ -46,22 +56,14 @@ bool method_behavior(uint64_t method, MaaWSMethodBehavior& i, MaaWSError& e) {
     }
     return true;
 }
-bool validate_options(const CaptureOptions& o, MaaWSError& e) {
+static bool validate_options_without_pipewire_cache(const CaptureOptions& o, MaaWSError& e) {
     const auto& t = o.target;
     const auto invalid = [&](const char* text) { e = capture_error(MAA_WS_INVALID_ARGUMENT, MAA_WS_STAGE_CREATE, text); return false; };
-    constexpr uint64_t known = MAA_WS_POLICY_FRAMEPOOL_CACHE | MAA_WS_POLICY_DXGI_CACHE |
-        MAA_WS_POLICY_STRICT_BACKGROUND | MAA_WS_POLICY_FRESH_ONLY | MAA_WS_POLICY_DIAGNOSTICS | MAA_WS_POLICY_PIPEWIRE_CACHE;
-    if (o.policy.flags & ~known) return invalid("Unknown capture policy flags");
-    if ((o.policy.flags & MAA_WS_POLICY_PIPEWIRE_CACHE) &&
-        (!MWS_PIPEWIRE_AVAILABLE || t.type != MAA_WS_TARGET_PIPEWIRE || (o.methods && !(o.methods & Method_PipeWire)))) {
-        e = capture_error(MAA_WS_UNSUPPORTED_OPTION, MAA_WS_STAGE_CREATE, "PipeWire caching requires an available PipeWire source");
+    if (o.policy.max_native_sample_age_ns && (!detail::native_age_methods || t.type == MAA_WS_TARGET_CUSTOM)) {
+        e = capture_error(MAA_WS_UNSUPPORTED_OPTION, MAA_WS_STAGE_CREATE, "Native sample age requires a trusted Windows capture method");
         return false;
     }
-    if (o.policy.max_native_sample_age_ns) {
-        e = capture_error(MAA_WS_UNSUPPORTED_OPTION, MAA_WS_STAGE_CREATE, "Requested ABI 4 policy is not implemented");
-        return false;
-    }
-    if ((o.policy.flags & MAA_WS_POLICY_FRAMEPOOL_CACHE) && (current_platform() != MAA_WS_PLATFORM_WINDOWS || !MWS_FRAMEPOOL_AVAILABLE ||
+    if (!o.policy.max_native_sample_age_ns && (o.policy.flags & MAA_WS_POLICY_FRAMEPOOL_CACHE) && (current_platform() != MAA_WS_PLATFORM_WINDOWS || !MWS_FRAMEPOOL_AVAILABLE ||
         t.type != MAA_WS_TARGET_WINDOW || (o.methods && !(o.methods & Method_FramePool)))) {
         e = capture_error(MAA_WS_UNSUPPORTED_OPTION, MAA_WS_STAGE_CREATE, "FramePool caching requires an available authorized FramePool window backend"); return false;
     }
@@ -104,30 +106,42 @@ bool validate_options(const CaptureOptions& o, MaaWSError& e) {
     if ((t.type == MAA_WS_TARGET_WLR || t.type == MAA_WS_TARGET_PIPEWIRE) && current_platform() != MAA_WS_PLATFORM_LINUX) {
         e = capture_error(MAA_WS_UNSUPPORTED_OPTION, MAA_WS_STAGE_CREATE, "Linux target is unsupported on this platform"); return false;
     }
-    uint64_t candidates = 0;
-    for (uint64_t bit = 1; bit <= Method_ScreenCaptureKit; bit <<= 1) {
-        MaaWSMethodCapabilities i {};
-        method_capabilities(bit, i, e);
-        const bool matching = t.type == MAA_WS_TARGET_PIPEWIRE ? bit == Method_PipeWire
-            : t.type == MAA_WS_TARGET_WLR ? bit == Method_Wlr : (i.scopes & target_scope(t)) != 0;
-        if (i.available && matching) candidates |= bit;
-    }
-    if ((o.methods && (o.methods & ~candidates)) || !candidates) {
+    const auto methods = detail::candidate_methods(o);
+    if (!methods.available || (o.methods & ~methods.available)) {
         e = capture_error(MAA_WS_METHOD_UNAVAILABLE, MAA_WS_STAGE_CREATE, "Requested method is unknown, unbuilt, or outside target scope", o.methods); return false;
     }
-    candidates = o.methods ? o.methods : candidates;
-    if (o.policy.flags & MAA_WS_POLICY_STRICT_BACKGROUND) {
-        uint64_t safe = 0;
-        for (uint64_t bit = 1; bit <= Method_ScreenCaptureKit; bit <<= 1) if (candidates & bit) {
-            MaaWSMethodBehavior behavior {}; method_behavior(bit, behavior, e);
-            if (behavior.flags & MAA_WS_BEHAVIOR_NO_ACTIVATE) safe |= bit;
-        }
-        candidates = safe;
-        if (!candidates) { e = capture_error(MAA_WS_UNSUPPORTED_OPTION, MAA_WS_STAGE_CREATE, "No authorized method satisfies strict background policy", o.methods); return false; }
+    if (o.policy.max_native_sample_age_ns && !(methods.authorized & detail::native_age_methods)) {
+        e = capture_error(MAA_WS_UNSUPPORTED_OPTION, MAA_WS_STAGE_CREATE, "No authorized method supports native sample age", o.methods);
+        return false;
     }
-    if ((o.policy.flags & MAA_WS_POLICY_DXGI_CACHE) && !(candidates & (Method_DXGI_DesktopDup | Method_DXGI_DesktopDup_Window))) {
+    if (!methods.enabled) {
+        e = capture_error(MAA_WS_UNSUPPORTED_OPTION, MAA_WS_STAGE_CREATE, "No authorized method satisfies strict background policy", o.methods); return false;
+    }
+    if ((o.policy.flags & MAA_WS_POLICY_FRAMEPOOL_CACHE) && !(methods.enabled & Method_FramePool)) {
+        e = capture_error(MAA_WS_UNSUPPORTED_OPTION, MAA_WS_STAGE_CREATE, "FramePool caching requires an available authorized FramePool window backend"); return false;
+    }
+    if ((o.policy.flags & MAA_WS_POLICY_DXGI_CACHE) && !(methods.enabled & (Method_DXGI_DesktopDup | Method_DXGI_DesktopDup_Window))) {
         e = capture_error(MAA_WS_UNSUPPORTED_OPTION, MAA_WS_STAGE_CREATE, "DXGI caching requires an authorized DXGI backend after policy filtering"); return false;
     }
     e = capture_error(MAA_WS_OK, 0, ""); return true;
+}
+
+bool validate_options(const CaptureOptions& o, MaaWSError& e) {
+    constexpr uint64_t known = MAA_WS_POLICY_FRAMEPOOL_CACHE | MAA_WS_POLICY_DXGI_CACHE |
+        MAA_WS_POLICY_STRICT_BACKGROUND | MAA_WS_POLICY_FRESH_ONLY | MAA_WS_POLICY_DIAGNOSTICS | MAA_WS_POLICY_PIPEWIRE_CACHE;
+    if (o.policy.flags & ~known) {
+        e = capture_error(MAA_WS_INVALID_ARGUMENT, MAA_WS_STAGE_CREATE, "Unknown capture policy flags");
+        return false;
+    }
+    if ((o.policy.flags & MAA_WS_POLICY_PIPEWIRE_CACHE) &&
+        (!MWS_PIPEWIRE_AVAILABLE || o.target.type != MAA_WS_TARGET_PIPEWIRE || (o.methods && !(o.methods & Method_PipeWire)))) {
+        // On Windows, a strict native-age request reports explicit method unavailability
+        // before cache incompatibility. Preserve the existing cache error for all other cases.
+        if (detail::native_age_methods && o.policy.max_native_sample_age_ns && o.methods &&
+            !validate_options_without_pipewire_cache(o, e) && e.code == MAA_WS_METHOD_UNAVAILABLE) return false;
+        e = capture_error(MAA_WS_UNSUPPORTED_OPTION, MAA_WS_STAGE_CREATE, "PipeWire caching requires an available PipeWire source");
+        return false;
+    }
+    return validate_options_without_pipewire_cache(o, e);
 }
 }

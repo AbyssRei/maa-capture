@@ -51,8 +51,10 @@ public: // from ScreencapBase
 private:
     struct Worker;
     std::unique_ptr<Worker> worker_;
-    std::optional<Image> capture_on_worker();
-    std::optional<Image> read_frame_on_worker();
+    enum class ReadMode { Foreground, QueuedForeground, IdleRefresh };
+    std::optional<Image> capture_on_worker(ReadMode mode);
+    std::optional<Image> read_frame_on_worker(ReadMode mode);
+    bool validate_native_time(uint64_t stamp, ReadMode mode);
     bool report_closed_item();
     bool init();
     bool init_texture(winrt::com_ptr<ID3D11Texture2D> raw_texture);
@@ -80,7 +82,8 @@ private:
     winrt::event_token closed_token_ {};
     std::shared_ptr<std::atomic_bool> frame_ready_;
     winrt::event_token arrived_token_ {};
-    bool refreshing_cache_ = false;
+    bool idle_refresh_ = false;
+    uint64_t (*strict_native_now_ns_)() = nullptr;
     int64_t native_sample_time_ = 0;
     RECT captured_bounds_ {};
     MaaWSError foreground_error_ = capture_error(MAA_WS_OK,0,"");

@@ -22,8 +22,9 @@ methods = [worker, destructor] + [function(signature) for signature in (
     'std::optional<CaptureFrame> FramePoolScreencap::screencap()',
     'bool FramePoolScreencap::validate_pending_frame(',
     'std::optional<Image> FramePoolScreencap::capture_image()',
-    'std::optional<Image> FramePoolScreencap::capture_on_worker()',
-    'std::optional<Image> FramePoolScreencap::read_frame_on_worker()',
+    'std::optional<Image> FramePoolScreencap::capture_on_worker(',
+    'std::optional<Image> FramePoolScreencap::read_frame_on_worker(',
+    'bool FramePoolScreencap::validate_native_time(',
     'bool FramePoolScreencap::report_closed_item()',
     'bool FramePoolScreencap::init()',
     'void FramePoolScreencap::uninit()',
@@ -35,5 +36,6 @@ methods += [function(signature, base) for signature in (
     'void TargetScreencapBase::invalidate_cache(',
     'bool TargetScreencapBase::validate_pending_frame(',
     'std::optional<CaptureFrame> TargetScreencapBase::screencap()',
+    'std::optional<CaptureFrame> TargetScreencapBase::sample_frame(',
 )]
 output.write_text('namespace current_probe {\n' + helpers + '\n'.join(methods) + '\n}\n', encoding='utf-8', newline='\n')
