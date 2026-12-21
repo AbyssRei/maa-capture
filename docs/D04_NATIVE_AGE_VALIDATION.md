@@ -6,6 +6,16 @@ ABI 4 的 `max_native_sample_age_ns` 非零时只接受 Windows DXGI 整屏、�
 
 [操作策略](../include/maa-capture/CaptureControl.hpp)以同域当前值检查原始样本；等于上限允许，无效值、未知域、未来值或过龄返回 `STALE_FRAME`。FramePool 在更新去重时间及后台缓存前额外拒绝无效或未来时间，后台不持有前台取消句柄或年龄预算。有效重复时间沿用原无更新语义。公共层复制后、候选试用及正式选取解绑后、Manager 分配交付编号前复验。暂存过期先重采，缓存不刷新采样时间，取消与操作期限优先。详见[集成契约](INTEGRATION.md)。
 
+## 远端 CI（2026-12-21）
+
+`main` 推送 `9354cbf2d03b2ea67304906288047d7c05c3210f` 触发[构建与发布 #44](https://github.com/AbyssRei/maa-capture/actions/runs/50758827039)，结论 **Success**。耗时 10 分 58 秒，7 个产物；14 个任务通过、0 个失败，`release` 和 `publish-pypi` 按条件跳过，未发布。下文各轮“未运行远端 CI”指推送前的本地验证阶段。
+
+- Windows x64、Linux x64、macOS arm64 构建均通过。[Windows 任务](https://github.com/AbyssRei/maa-capture/actions/runs/50758827039/job/156632860190)覆盖 FramePool 开关、原生年龄离线诊断、六语言策略矩阵、真实 D03 ABI 4 对照及 ABI 3 拒绝、SDK 解包消费。
+- Python 绑定打包通过，最终 wheel 验证 6/6，三平台源码重建 3/3。
+- [隔离 PipeWire 回归](https://github.com/AbyssRei/maa-capture/actions/runs/50758827039/job/156632860211)：Ubuntu 26.04.1、GCC 15.2.0、CMake 4.5.1、Python 3.14.4、PipeWire 1.6.2、WirePlumber 0.5.13。状态 CTest 29/29、协议 CTest 1/1；主场景 68/68、生命周期 4/4、策略 34/34，共 106/106，摘要计时 186 秒。正式 SDK 未启用 PipeWire。
+
+GitHub API 限流后通过 Actions 网页核对提交、任务状态和回归摘要。页面列出 4 条 macOS arm64 运行器容量提示，相关任务均通过。CI 不替代[实机验收](D04_DESKTOP_VALIDATION.md)，也不改变专用整屏未测和 DXGI ROI 过龄回放未稳定触发的结论。
+
 ## R6 夹具修复后追加回归（2026-12-21）
 
 仅调整测试窗口重绘处理，沿用下节三套二进制及工具链，两个 Release 哈希均与 R6 清单一致。[离线测试](../tests/test_native_age_diagnostic.py)验证只在冻结、自有 HWND、WM_PAINT 三条件同时满足时，才在默认消息派发之后恢复原位图；Windows 与 WSL 各 20/20。Windows Python 发现模式 71 通过、1 项平台跳过，项目与 FFI 一致性通过。
