@@ -7,7 +7,15 @@
 - 创建统一为 `MaaWSManagerCreate(&options, &error)`，删除 `MaaWSManagerCreateWithPolicy` 和 `MaaWSManagerCreateAdvanced`，公开 `MaaWS` 导出从 27 个变为 25 个。配置清零，设置配置、目标及错误结构的 `struct_size`；`options.policy` 是按值嵌入的 48 字节策略，没有自己的尺寸头。`MaaWSAdvancedCapturePolicy` 与 `MAA_WS_FEATURE_ADVANCED_POLICY` 退役。C++ 使用 `options.policy.flags` 等同名字段。
 - 六语言统一使用[单份 CaptureOptions](../bindings/README.md)。把顶层 FramePool 缓存参数移入策略；Rust 不再提供 `new_with_policy`，将策略写入 `CaptureOptions.policy` 后调用 `Manager::new`。
 - x64 配置从 832 增至 880 字节，采样结构从 56 增至 64 字节。旧尺寸必须拒绝。`protected_content_status` 为独立三态，`reserved` 和 `reserved2` 必须为零。`max_native_sample_age_ns` 与 `max_sample_age_ns` 分开，不得回退到库侧时间。
-- 正式 SDK 仍不编入 PipeWire；请求 PipeWire 缓存或非零原生年龄限制会失败。Windows DXGI 现在声明 `MAA_WS_FEATURE_PROTECTED_CONTENT`（8192），`protected_content_status` 不再恒为 0。旧库缺位、其他后端及自定义来源按 UNKNOWN 处理。1 仅表示系统未报告遮罩，2 表示系统报告遮罩；窗口裁剪继承整个输出的报告，不表示窗口内一定有遮罩。不要把结构中有字段当作可用能力。详见[集成契约](INTEGRATION.md)。
+- 正式 SDK 仍不编入 PipeWire；请求 PipeWire 缓存会失败。Windows DXGI 现在声明 `MAA_WS_FEATURE_PROTECTED_CONTENT`（8192），`protected_content_status` 不再恒为 0。旧库缺位、其他后端及自定义来源按 UNKNOWN 处理。1 仅表示系统未报告遮罩，2 表示系统报告遮罩；窗口裁剪继承整个输出的报告，不表示窗口内一定有遮罩。不要把结构中有字段当作可用能力。详见[集成契约](INTEGRATION.md)。
+
+### Windows 原生年龄上限（D04）
+
+严格 FramePool 前台请求可能因系统提供稍早可读的帧而额外等待，每帧预算 5 ms，不延长连接或取图期限。仅在原生时间到达后才允许交付；5 ms 不是年龄宽限。后台刷新与 DXGI 不等待。无需修改绑定配置。
+
+ABI 4 布局不变。`max_native_sample_age_ns=0` 保持原行为。非零值须先检查 `MAA_WS_FEATURE_NATIVE_SAMPLE_AGE`（16384）；没有该位的旧运行库不能使用该策略。Windows DXGI 整屏、窗口 ROI 和已编入的 FramePool 支持。若同时设置 `max_sample_age_ns` 或 `fresh_only`，必须分别满足；不要用交付时间重算原生年龄。
+
+调用方应区分创建时没有合格方法的 `UNSUPPORTED_OPTION`、方法未编入的 `METHOD_UNAVAILABLE` 和取样证据不足或过龄的 `STALE_FRAME`。特别是 DXGI 仅指针更新可能没有桌面呈现时间；不能用鼠标时间补齐。`connect` 同样会验证首帧，过小的上限可能使连接失败。C++ 使用方须与新 SDK 一起重编。
 
 ### PipeWire 静态画面与显式缓存（仅隔离测试库）
 

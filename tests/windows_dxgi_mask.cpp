@@ -141,6 +141,132 @@ struct MaskOutput : mws::DesktopDupScreencap {
     }
 };
 
+namespace {
+uint64_t injected_native_now_ns;
+uint64_t read_native_now_ns() { return injected_native_now_ns; }
+
+// Independent default-policy coverage; keep the historical all-pointer
+// Manager sequence and its resource counts unchanged.
+int check_mixed_native_sequence() {
+    state = {};
+    {
+        state.discard_first = true;
+        auto output = std::make_shared<MaskOutput>();
+        mws::ScreencapMgr manager({mws::CaptureTarget::monitor("test"), mws::Method_DXGI_DesktopDup});
+        mws::ScreencapMgrTestAccess::add(manager, mws::method_name(mws::Method_DXGI_DesktopDup), output);
+        state.masked = TRUE;
+        CHECK(manager.connect() && state.acquisitions == 2);
+        auto first = manager.screencap();
+        CHECK(first && (first->sample.flags & MAA_WS_SAMPLE_CONNECT_PENDING));
+        const auto saved = first->sample;
+        output->idle = false;
+        LARGE_INTEGER frequency {};
+        CHECK(QueryPerformanceFrequency(&frequency) && frequency.QuadPart > 0);
+        auto previous_id = saved.sample_id;
+        for (unsigned i = 0; i < sequence_length; ++i) {
+            const bool masked = i % 2 != 0;
+            const bool present = i % 4 >= 2; // Cross timed / pointer-only with TRUE / FALSE.
+            const auto seconds = i + 1;
+            state.present_ticks = present ? seconds * frequency.QuadPart : 0;
+            state.masked = masked;
+            state.pixel[0] = static_cast<unsigned char>(i);
+            auto frame = manager.screencap();
+            CHECK(frame && frame->image.data[0] == i && frame->sample.protected_content_status ==
+                  (masked ? MAA_WS_PROTECTED_CONTENT_MASKED : MAA_WS_PROTECTED_CONTENT_NOT_REPORTED_MASKED) &&
+                  frame->sample.flags == MAA_WS_SAMPLE_NEW && frame->sample.sample_id > previous_id &&
+                  frame->sample.session_id == saved.session_id && !frame->sample.reserved && !frame->sample.reserved2 &&
+                  frame->sample.native_clock == (present ? MAA_WS_NATIVE_CLOCK_WINDOWS_QPC : MAA_WS_NATIVE_CLOCK_UNKNOWN) &&
+                  frame->sample.native_sampled_at_ns == (present ? seconds * 1'000'000'000ULL : 0));
+            previous_id = frame->sample.sample_id;
+        }
+        manager.inactive();
+    }
+    CHECK(check_transactions("mixed native sequence", sequence_length + 2, sequence_length + 2, 1));
+    return 0;
+}
+
+int check_native_age() {
+    state = {};
+    LARGE_INTEGER frequency {};
+    CHECK(QueryPerformanceFrequency(&frequency) && frequency.QuadPart > 0);
+    constexpr uint64_t present_ns = 2'000'000'000, limit_ns = 1'000;
+    {
+        MaskOutput output;
+        const auto operation = std::make_shared<mws::CaptureOperation>();
+        operation->max_native_sample_age_ns = limit_ns;
+        operation->native_now_ns = read_native_now_ns;
+        output.set_operation(operation);
+        injected_native_now_ns = present_ns + limit_ns;
+        state.present_ticks = 2 * frequency.QuadPart;
+        state.masked = TRUE;
+        const auto seed = output.screencap();
+        CHECK(seed && seed->sample.flags == MAA_WS_SAMPLE_NEW &&
+              seed->sample.native_clock == MAA_WS_NATIVE_CLOCK_WINDOWS_QPC && seed->sample.native_sampled_at_ns == present_ns &&
+              seed->sample.protected_content_status == MAA_WS_PROTECTED_CONTENT_MASKED);
+
+        output.idle = true;
+        const auto replay = output.screencap();
+        CHECK(replay && replay->sample.flags == MAA_WS_SAMPLE_REUSED && replay->sample.sample_id == seed->sample.sample_id &&
+              replay->sample.session_id == seed->sample.session_id && replay->sample.sampled_at_ns == seed->sample.sampled_at_ns &&
+              replay->sample.native_clock == seed->sample.native_clock && replay->sample.native_sampled_at_ns == present_ns &&
+              replay->sample.protected_content_status == MAA_WS_PROTECTED_CONTENT_MASKED);
+        ++injected_native_now_ns;
+        CHECK(!output.screencap() && output.last_error().code == MAA_WS_STALE_FRAME &&
+              output.last_error().stage == MAA_WS_STAGE_CAPTURE && output.last_error().method == MAA_WS_METHOD_DXGI_DESKTOP_DUP);
+        output.idle = false;
+        CHECK(!output.screencap() && output.last_error().code == MAA_WS_STALE_FRAME);
+
+        // The fixture still supplies LastMouseUpdateTime. Neither polarity of
+        // ProtectedContentMaskedOut makes a pointer-only update a timed sample.
+        state.present_ticks = 0;
+        // Make a substituted mouse timestamp look young enough to pass age
+        // checks. Rejection must come from missing presentation evidence.
+        injected_native_now_ns = mws::detail::native_counter_to_ns(mouse_update_ticks, frequency.QuadPart);
+        CHECK(injected_native_now_ns);
+        for (bool masked : {true, false}) {
+            state.masked = masked;
+            CHECK(!output.screencap() && output.last_error().code == MAA_WS_STALE_FRAME);
+        }
+
+        state.present_ticks = 3 * frequency.QuadPart;
+        injected_native_now_ns = 3'000'000'000;
+        state.pixel[0] = 42;
+        const auto recovered = output.screencap();
+        CHECK(recovered && recovered->sample.flags == MAA_WS_SAMPLE_NEW && recovered->sample.sample_id > seed->sample.sample_id &&
+              recovered->sample.native_sampled_at_ns == injected_native_now_ns && recovered->image.data[0] == 42 &&
+              recovered->sample.protected_content_status == MAA_WS_PROTECTED_CONTENT_NOT_REPORTED_MASKED);
+        CHECK(seed->sample.protected_content_status == MAA_WS_PROTECTED_CONTENT_MASKED);
+    }
+    CHECK(check_transactions("native age", 5, 5, 1));
+    state = {};
+    {
+        MaskOutput output;
+        auto operation = std::make_shared<mws::CaptureOperation>();
+        operation->max_native_sample_age_ns = limit_ns;
+        operation->native_now_ns = read_native_now_ns;
+        output.set_operation(operation);
+        for (unsigned i = 0; i < sequence_length; ++i) {
+            const auto seconds = 10 + i;
+            state.present_ticks = i % 4 == 1 ? 0 : seconds * frequency.QuadPart;
+            state.masked = i % 2;
+            state.pixel[0] = static_cast<unsigned char>(i);
+            const auto native = seconds * 1'000'000'000ULL;
+            injected_native_now_ns = native + limit_ns + (i % 4 == 2);
+            auto frame = output.screencap();
+            if (i % 4 == 1 || i % 4 == 2) {
+                CHECK(!frame && output.last_error().code == MAA_WS_STALE_FRAME);
+            } else {
+                CHECK(frame && frame->sample.native_sampled_at_ns == native && frame->image.data[0] == i &&
+                      frame->sample.protected_content_status == (state.masked ? MAA_WS_PROTECTED_CONTENT_MASKED :
+                                                                 MAA_WS_PROTECTED_CONTENT_NOT_REPORTED_MASKED));
+            }
+        }
+    }
+    CHECK(check_transactions("native age sequence", sequence_length, sequence_length, 1));
+    return 0;
+}
+}
+
 int main() {
     state = {};
     {
@@ -252,6 +378,8 @@ int main() {
     CHECK(check_transactions("ROI", 4, 4, 2));
     CHECK(check_output_transactions("ROI recovery A", 3, 3, 1, &state));
     CHECK(check_output_transactions("ROI recovery B", 1, 1, 1, &state.secondary));
-    std::printf("warmup pending replay sequence=%u unknown reconnect map ROI crop recovery and output switches passed\n", sequence_length);
+    CHECK(check_mixed_native_sequence() == 0);
+    CHECK(check_native_age() == 0);
+    std::printf("warmup pending replay sequence=%u unknown reconnect map ROI crop recovery output switches and native age passed\n", sequence_length);
     return 0;
 }

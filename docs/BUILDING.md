@@ -135,7 +135,13 @@ SDK 解包验证拒绝遮罩测试工程目录、原 Rust 专用探针及原 C# 
 
 Windows x64 CI 额外运行反向错代检查。C 切换脚本的 `--build-abi3 <新目录>` 需要完整 Git 历史，从脚本固定的 `07f9222e` 构建 Release、FramePool OFF 的真实 ABI 3 SDK。完成当前绑定的编译及同代运行后，在仓库根目录运行 `./scripts/check-abi3-bindings.ps1 -NativeDir <新目录>/sdk/bin`（Rust 仍链接当前 ABI 4 导入库）。[六语言检查](../scripts/check-abi3-bindings.ps1)使用独立进程，只有明确的 ABI 不匹配才通过，缺少依赖或其他创建错误均失败。旧 SDK 仅用于测试，不加入分发包。
 
-### Windows D03 同代旧库能力位对照
+### Windows D04 同代旧库能力位与原生年龄
+
+在下节历史命令中，D04 对照将旧库提交改为 `7522dcc2`、两行旧库的预期三位掩码改为 `8192`、两行当前库的预期改为 `24576`。预期完整掩码 ON `0x2fdf → 0x6fdf`、OFF `0x2fcf → 0x6fcf`。Windows CI 从 Git 归档构建真实 D03 库，给上方独立矩阵分别传 `--legacy-abi4 <ON 构建目录>/Release/maa-capture.dll` 和 `--legacy-abi4 <OFF 构建目录>/Release/maa-capture.dll`。保留各构建目录下的 `maa-capture-build-Release.json`；入口核验提交 `7522dcc261a91f5482659a4f8ca00549080b5e9a` 和 DLL SHA-256，Python、Node 子进程还核对实际加载路径、文件哈希、运行时提交、ABI、方法及能力。单独复制 DLL 或传入缺位替身均不合格。年龄矩阵与 D03 遮罩矩阵分开判定；替身回显库侧/原生上限和策略标志只验证绑定传参，不模拟系统时间。
+
+固定时钟及解绑复验命令见 [D04 记录](D04_NATIVE_AGE_VALIDATION.md)，双屏本地桌面运行要求与证据见[实机记录](D04_DESKTOP_VALIDATION.md)。
+
+### Windows D03 同代旧库能力位对照（历史命令，当前库须使用 D03 版本）
 
 与 ABI 3 错代检查不同，这里使用未接入 D03 的真实 ABI 4 基线 `659490f4`，检查 4096（PipeWire 缓存）、8192（遮罩报告）、16384（原生年龄）三位在基线全部关闭，在接入 D03 的 Windows DLL 中仅 8192 开启。以下命令从仓库根目录在 Git Bash 中执行；只归档已提交源码，在全新临时目录构建旧库，保留日志和 DLL，不修改或重配工作区现有构建。当前两套 Release DLL 须已构建，按实际目录修改路径。生成器示例为 Visual Studio 18 2026，须使用支持 FramePool 的 Windows SDK。
 

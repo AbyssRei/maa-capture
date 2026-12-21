@@ -183,6 +183,16 @@ int main(int argc, char** argv) {
     try {
         CHECK(argc == 2 && socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sockets) == 0);
         CHECK(fstat(sockets[0], &original) == 0 && fstat(sockets[1], &replacement) == 0);
+        // Reject the unsupported policy before duplicating a caller grant.
+        CHECK(MaaWSGetAbiVersion() == 4);
+        CHECK(!(MaaWSGetApiFeatures() & MAA_WS_FEATURE_NATIVE_SAMPLE_AGE));
+        MaaWSCaptureOptions strict {sizeof(strict)};
+        strict.target = mws::CaptureTarget::pipewire(sockets[0], 1);
+        strict.policy.max_native_sample_age_ns = 1;
+        MaaWSError unsupported {sizeof(unsupported)};
+        CHECK(!MaaWSManagerCreate(&strict, &unsupported));
+        CHECK(unsupported.code == MAA_WS_UNSUPPORTED_OPTION && unsupported.stage == MAA_WS_STAGE_CREATE);
+        CHECK(global_refs == 0 && calls == 0 && matches(sockets[0], original));
         if (!std::strcmp(argv[1], "inactive")) test_direct(true);
         else if (!std::strcmp(argv[1], "close")) test_direct(false);
         else if (!std::strcmp(argv[1], "reuse")) test_handoff(false);

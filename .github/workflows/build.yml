@@ -168,11 +168,37 @@ jobs:
               if ($LASTEXITCODE) { throw 'Go cgo runtime failed' }
             } finally { Pop-Location }
           } finally { $env:PATH=$savedPath; $env:LIB=$savedLib; $env:MAA_WS_LIB=$savedNative; $env:CGO_ENABLED=$savedCgo; $env:CC=$savedCC }
-      - name: Verify protected-content metadata in all six binding Managers
+      - name: Check native-age diagnostic classification without desktop access
+        if: runner.os == 'Windows'
+        run: python -BI -m unittest discover -s tests -p test_native_age_diagnostic.py
+      - name: Verify protected-content metadata and native-age policy in all six binding Managers
         if: runner.os == 'Windows'
         run: |
-          python -BI tests/binding_mask/run.py (Join-Path $env:RUNNER_TEMP 'binding-mask') --abi3 (Join-Path $env:RUNNER_TEMP 'abi3/sdk/bin/maa-capture.dll')
-          if ($LASTEXITCODE) { throw 'Protected-content binding matrix failed' }
+          # Keep the real pre-D04 ABI 4 control and test fixtures outside packaging directories.
+          $legacy = Join-Path $env:RUNNER_TEMP 'pre-d04-abi4'
+          $source = (New-Item -ItemType Directory (Join-Path $legacy 'source') -Force).FullName
+          $archive = Join-Path $legacy 'source.tar'
+          $baseline = git rev-parse --verify 7522dcc261a91f5482659a4f8ca00549080b5e9a
+          if ($LASTEXITCODE) { throw 'Pre-D04 revision not found' }
+          git archive --format=tar -o $archive $baseline
+          if ($LASTEXITCODE) { throw 'Pre-D04 source archive failed' }
+          tar -xf $archive -C $source
+          if ($LASTEXITCODE) { throw 'Pre-D04 source extraction failed' }
+          Set-Content -Encoding ascii (Join-Path $source 'SOURCE_COMMIT') $baseline
+          $controls = @()
+          foreach ($framepool in @('ON', 'OFF')) {
+            $build = Join-Path $legacy "build-$framepool"
+            cmake -S $source -B $build -A x64 -DMWS_BUILD_TESTS=OFF -DMWS_BUILD_SAMPLES=OFF "-DMWS_ENABLE_FRAMEPOOL=$framepool"
+            if ($LASTEXITCODE) { throw "Pre-D04 configure failed ($framepool)" }
+            cmake --build $build --config Release --parallel
+            if ($LASTEXITCODE) { throw "Pre-D04 build failed ($framepool)" }
+            $manifest = Get-Content -Raw (Join-Path $build 'maa-capture-build-Release.json') | ConvertFrom-Json
+            if ($manifest.options.framepool -ne [int]($framepool -eq 'ON')) { throw "Pre-D04 FramePool mismatch ($framepool)" }
+            $controls += @('--legacy-abi4', (Join-Path $build 'Release/maa-capture.dll'))
+          }
+          python -BI tests/binding_mask/run.py (Join-Path $env:RUNNER_TEMP 'binding-mask') `
+            --abi3 (Join-Path $env:RUNNER_TEMP 'abi3/sdk/bin/maa-capture.dll') @controls
+          if ($LASTEXITCODE) { throw 'Protected-content / native-age binding matrix failed' }
       - name: Reject the frozen ABI 3 DLL in all six ABI 4 bindings
         if: runner.os == 'Windows'
         run: |

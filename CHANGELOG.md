@@ -8,7 +8,8 @@
 
 - CI：Go 绑定无第三方模块，关闭工具链缓存；JNA 跟进最新稳定版，校验强摘要，临时下载失败有限重试；npm 严格检查依赖安装脚本，仅按包名批准 Koffi。
 - BREAKING CHANGE：C ABI / SOVERSION 从 R06 开发基线 3 升至 4。统一 `MaaWSManagerCreate`，移除两个独立策略入口，策略嵌入配置；x64 创建配置 880 字节，采样信息 64 字节。六语言绑定和 SDK 须成套升级。软件版本另行提升。
-- 正式 SDK 仍关闭 PipeWire；隔离库静态画面默认返回 `TIMEOUT`，只有显式开启缓存才可回放有效旧样本，不再因第四次静默报告捕获失败。非零原生年龄上限仍明确拒绝。
+- 正式 SDK 仍关闭 PipeWire；隔离库静态画面默认返回 `TIMEOUT`，只有显式开启缓存才可回放有效旧样本，不再因第四次静默报告捕获失败。
+- Windows FramePool 与 DXGI 支持独立的 `max_native_sample_age_ns`（功能位 16384）。零不启用；不支持的方法不参与严格试用，时间无效或过龄的样本不交付。
 - Windows DXGI 按样本报告输出级遮罩三态；窗口裁剪、暂存和回放保留原报告。其他来源为未知，不改变交付结果或 C ABI 4。
 - Windows FramePool 的 `SystemRelativeTime` 和 DXGI 的 `LastPresentTime` 归一化为单调 QPC 纳秒；零、无效或仅指针更新时原生时间未知。其他后端和自定义来源的原生时间未知，缓存保留原始元数据；没有 PipeWire 时间戳变更。原生时间不是应用渲染时间或内容变化证明。
 - `sampled_at_ns` / `timestamp_ns` 仍为库侧读取前时间，`delivered_at_ns` 独立记录交付；`fresh_only` 和 `max_sample_age_ns` 继续使用既有库侧时间语义。
