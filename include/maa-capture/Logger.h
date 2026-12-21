@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <ctime>
 #include <iomanip>
+#include <memory>
 #include <ostream>
 #include <sstream>
 #include <string>
@@ -75,15 +76,33 @@ class LoggerStream
 {
 public:
     explicit LoggerStream(LogLevel level)
-        : level_(level)
+        : level_(inactive_)
     {
+        if (level != inactive_) {
+            try {
+                std::construct_at(&ss_);
+                level_ = level;
+            }
+            catch (...) {
+                // Logging is best-effort, including stream construction.
+            }
+        }
     }
 
     ~LoggerStream()
     {
-        if (g_log_sink) {
-            g_log_sink(level_, ss_.str());
+        if (level_ == inactive_) {
+            return;
         }
+        try {
+            if (g_log_sink && !ss_.fail()) {
+                g_log_sink(level_, ss_.str());
+            }
+        }
+        catch (...) {
+            // Neither message materialization nor the sink may escape into capture.
+        }
+        std::destroy_at(&ss_);
     }
 
     LoggerStream(const LoggerStream&) = delete;
@@ -92,19 +111,37 @@ public:
     template <typename T>
     LoggerStream& operator<<(T&& value)
     {
-        ss_ << std::forward<T>(value);
-        return *this;
+        return append(std::forward<T>(value));
     }
 
     LoggerStream& operator<<(std::ostream& (*fn)(std::ostream&))
     {
-        fn(ss_);
-        return *this;
+        return append(fn);
     }
 
 private:
+    template <typename T>
+    LoggerStream& append(T&& value)
+    {
+        if (level_ != inactive_) {
+            try {
+                ss_ << std::forward<T>(value);
+            }
+            catch (...) {
+                std::destroy_at(&ss_);
+                level_ = inactive_;
+            }
+        }
+        return *this;
+    }
+
+    // An out-of-band level tracks the stream lifetime without changing the layout.
+    static constexpr LogLevel inactive_ = static_cast<LogLevel>(-1);
     LogLevel level_;
-    std::ostringstream ss_;
+    union
+    {
+        std::ostringstream ss_;
+    };
 };
 
 MWS_NS_END
