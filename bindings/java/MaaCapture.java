@@ -111,7 +111,7 @@ public final class MaaCapture extends NativeTypes {
             o.policy.connect_timeout_ns=policy.connectTimeoutNs();o.policy.capture_timeout_ns=policy.captureTimeoutNs();o.policy.first_frame_timeout_ns=policy.firstFrameTimeoutNs();
             if((o.policy.flags&POLICY_FRAMEPOOL_CACHE)!=0&&(features&16)==0)throw new UnsupportedOperationException("Native library does not support FramePool caching");
             if((o.policy.flags&POLICY_PIPEWIRE_CACHE)!=0&&(features&4096)==0)throw new UnsupportedOperationException("Native library does not support PipeWire caching");
-            if(o.policy.max_native_sample_age_ns!=0&&(features&16384)==0)throw new UnsupportedOperationException("Native library does not support native sample age limits");
+            if(o.policy.max_native_sample_age_ns!=0&&(features&FEATURE_NATIVE_SAMPLE_AGE)==0)throw new UnsupportedOperationException("Native library does not support native sample age limits");
             var e=sized(new MaaWSError());
             handle=api.MaaWSManagerCreate(o,e);
             if(handle==null)throw new IllegalArgumentException(text(e.message));

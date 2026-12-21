@@ -99,7 +99,9 @@ test('report a failed pixel release and retry during inactive',()=>{
     }finally{try{m.close();}finally{koffi.free=free;}}
 });
 console.log('Node.js ABI 4 OK');
-assert.throws(()=>new Manager({target:customTarget('test'),policy:{maxNativeSampleAgeNs:1n}}),/not available/);
+// On the Windows SDK this reaches native creation: a custom provider cannot certify native age.
+assert.throws(()=>new Manager({target:customTarget('test'),policy:{maxNativeSampleAgeNs:1n}}),
+    /Native sample age requires a trusted Windows capture method/);
 assert.throws(()=>new Manager({target:customTarget('test'),policy:{pipewireCache:true}}),/temporarily unavailable/);
 assert.throws(()=>new Manager({target:customTarget('test'),policy:{maxSampleAgeNs:Number.MAX_SAFE_INTEGER+1}}),/Unsafe integer/);
 const old=process.env.MAA_WS_ABI3_LIB;

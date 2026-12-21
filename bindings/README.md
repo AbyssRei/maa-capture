@@ -27,7 +27,11 @@
 | Rust | `Manager::new(CaptureOptions::new(target))?` |
 | Go | `NewManager(CaptureOptions{Target: target})` |
 
-六语言绑定统一通过 `MaaWSManagerCreate` 传递嵌入配置的策略，旧创建入口和独立高级策略结构已删除。FramePool/DXGI 的原生时间已保留；Windows DXGI 按帧报告整个输出的遮罩状态（0 未知、1 系统未报告遮罩、2 系统报告遮罩），窗口 ROI 不定位遮罩。其他后端、自定义来源、缺少能力位 8192 或未知编码均按未知处理。正式 SDK 不提供 PipeWire、显式 PipeWire 缓存和严格原生年龄限制。仅 Linux 隔离库支持 PipeWire 默认严格等待和显式缓存，可用 C/C++ 或 Python 验证；其余五种绑定的支持范围仍是 Windows x64，缺少能力时明确拒绝，不将策略字段视为 Linux 支持。参见[集成契约](../docs/INTEGRATION.md)。
+六语言绑定统一通过 `MaaWSManagerCreate` 传递嵌入配置的策略，旧创建入口和独立高级策略结构已删除。FramePool/DXGI 的原生时间已保留；Windows DXGI 按帧报告整个输出的遮罩状态（0 未知、1 系统未报告遮罩、2 系统报告遮罩），窗口 ROI 不定位遮罩。其他后端、自定义来源、缺少能力位 8192 或未知编码均按未知处理。
+
+库侧年龄与严格原生采样年龄是两个独立的纳秒上限，0 不限制；同时设置时必须同时满足。严格原生年龄要求运行库声明功能位 16384，并使用可信的 FramePool 或 DXGI 原生时间，不退回库侧时间。缺位时绑定拒绝非零请求。有能力位时，原生创建对自定义 provider 或授权方法均无可信时间的请求返回 `UNSUPPORTED_OPTION`（3）；显式指定未知、未编入（例如 FramePool OFF 时指定 FramePool）或超出目标范围的方法则返回 `METHOD_UNAVAILABLE`（4）。各绑定沿用已有的创建错误接口，可能在调用原生前拒绝配置。`fresh_only` 和缓存策略不放宽年龄检查。
+
+正式 SDK 不提供 PipeWire 或显式 PipeWire 缓存。仅 Linux 隔离库支持 PipeWire 默认严格等待和显式缓存，可用 C/C++ 或 Python 验证；其余五种绑定的支持范围仍是 Windows x64，不将策略字段视为 Linux 支持。参见[集成契约](../docs/INTEGRATION.md)。
 取消句柄独立于 Manager，须按对应绑定的 close/Dispose/AutoCloseable/Drop 契约释放。
 
 ### 自定义 provider 的生命周期和错误

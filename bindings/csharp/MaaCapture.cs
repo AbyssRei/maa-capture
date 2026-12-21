@@ -106,7 +106,7 @@ public sealed class Manager:IDisposable {
         if((options.policy.flags & ~63UL)!=0)throw new ArgumentOutOfRangeException(nameof(policy),"Unknown policy flags");
         if((options.policy.flags & 1)!=0 && (features & 16)==0)throw new NotSupportedException("Native library does not support FramePool caching");
         if((options.policy.flags & 32)!=0 && (features & 4096)==0)throw new NotSupportedException("Native library does not support PipeWire caching");
-        if(policy.MaxNativeSampleAgeNs!=0 && (features & 16384)==0)throw new NotSupportedException("Native library does not support native sample age limits");
+        if(policy.MaxNativeSampleAgeNs!=0 && (features & (ulong)ApiFeatures.NativeSampleAge)==0)throw new NotSupportedException("Native library does not support native sample age limits");
         options.policy.max_sample_age_ns=policy.MaxSampleAgeNs;options.policy.max_native_sample_age_ns=policy.MaxNativeSampleAgeNs;
         options.policy.connect_timeout_ns=policy.ConnectTimeoutNs;options.policy.capture_timeout_ns=policy.CaptureTimeoutNs;options.policy.first_frame_timeout_ns=policy.FirstFrameTimeoutNs;
         handle=Native.MaaWSManagerCreate(ref options,ref error);
