@@ -136,6 +136,9 @@ bool TargetScreencapBase::validate_source() {
     return valid;
 }
 std::optional<CaptureFrame> TargetScreencapBase::screencap() {
+    return sample_frame(false);
+}
+std::optional<CaptureFrame> TargetScreencapBase::sample_frame(bool defer_id) {
     std::lock_guard lock(capture_mutex_);
 #if defined(_WIN32)
     auto old = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -155,8 +158,12 @@ std::optional<CaptureFrame> TargetScreencapBase::screencap() {
     // PipeWire resolves a static node descriptor (no pixel geometry). Its
     // negotiated generation, not a comparison with 0x0, validates the sample.
     const bool stream = method_ == MAA_WS_METHOD_PIPEWIRE;
+    const auto invalidate_publication = [&] {
+        invalidate_cache(stream ? "stream" : (error_.code == MAA_WS_STALE_FRAME ? "freshness" : "interrupted"));
+    };
     const auto verify_publication = [&](const CaptureFrame& candidate) {
-        if (!stream) return true;
+        // Cloning the replay or the cache copy can exhaust a strict age budget.
+        if (!stream) return !operation_ || !operation_->max_native_sample_age_ns || operation_->accepts(candidate, error_);
         const bool valid = validate_pending_frame(candidate);
         // Revalidation may block on the media loop. Termination takes priority,
         // even if the source also became invalid while acquiring that lock.
@@ -185,7 +192,8 @@ std::optional<CaptureFrame> TargetScreencapBase::screencap() {
     if (operation_ && !operation_->check(error_,method_)) { invalidate_cache("interrupted"); return {}; }
     if (!image || image->empty()) {
         if (!error_.code) error_ = capture_error(MAA_WS_CAPTURE_FAILED, MAA_WS_STAGE_CAPTURE, "Native backend failed to capture", method_);
-        if (cache_timeout_ && error_.code == MAA_WS_TIMEOUT && cached_frame_ && cached_frame_->sample.session_id == capture_session_) {
+        if (cache_timeout_ && error_.code == MAA_WS_TIMEOUT && cached_frame_ && cached_frame_->sample.session_id == capture_session_ &&
+            (!operation_ || operation_->rejected_pending_sample != CaptureOperation::SampleIdentity::of(*cached_frame_))) {
             const auto timeout = error_;
             auto replay = *cached_frame_; replay.sample.flags = MAA_WS_SAMPLE_REUSED;
             MaaWSFrameInfo after {};
@@ -193,7 +201,7 @@ std::optional<CaptureFrame> TargetScreencapBase::screencap() {
                 && detail::same_source(before, after, error_) && (stream || detail::same_source(cached_frame_->source, after, error_))
                 && validate_pending_frame(*cached_frame_) && (!operation_ || operation_->accepts(replay,error_))) {
                 replay.image = replay.image.clone();
-                if (!verify_publication(replay)) { invalidate_cache("stream"); return {}; }
+                if (!verify_publication(replay)) { invalidate_publication(); return {}; }
                 if (diagnostics_) {
                     const auto count = ++replay_count_;
                     if (count <= 4 || !(count & (count - 1))) LogDebug << "event=cache_replay method=" << method_ << " sample=" << replay.sample.sample_id
@@ -219,7 +227,8 @@ std::optional<CaptureFrame> TargetScreencapBase::screencap() {
     source_.content_rect = { 0, 0, double(image->cols), double(image->rows) };
     source_.timestamp_ns = sampled_at_ns;
     CaptureFrame frame { std::move(*image), source_ };
-    frame.sample = {sizeof(MaaWSFrameSampleInfo), MAA_WS_SAMPLE_NEW, ++next_sample_, source_.timestamp_ns, 0, capture_session_,
+    const auto sample_id = defer_id ? next_sample_ + 1 : ++next_sample_;
+    frame.sample = {sizeof(MaaWSFrameSampleInfo), MAA_WS_SAMPLE_NEW, sample_id, source_.timestamp_ns, 0, capture_session_,
                     native_sampled_at_ns_, native_sampled_at_ns_ ? MAA_WS_NATIVE_CLOCK_WINDOWS_QPC : MAA_WS_NATIVE_CLOCK_UNKNOWN, 0,
                     protected_content_status_, 0};
     if (operation_ && !operation_->accepts(frame,error_)) return {};
@@ -230,7 +239,7 @@ std::optional<CaptureFrame> TargetScreencapBase::screencap() {
         copy = frame;
         copy->image = frame.image.clone();
     }
-    if (!verify_publication(frame)) { invalidate_cache("stream"); return {}; }
+    if (!verify_publication(frame)) { invalidate_publication(); return {}; }
     if (copy) cached_frame_ = std::move(copy);
     return frame;
 }

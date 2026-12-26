@@ -15,15 +15,26 @@
 #include <thread>
 
 using mws::CaptureFrame;
+using mws::CaptureOperation;
 using mws::Image;
 using mws::capture_error;
 using mws::bgra_to_bgr;
 using mws::capture_clock_ns;
 
+namespace mws {
+struct CaptureCancellationTestAccess {
+    static void arm(CaptureOperation& op) {
+        op.epoch = 2;
+        op.cancellation = std::make_shared<CaptureCancellation>();
+        op.cancellation->state_.store(op.epoch);
+    }
+};
+}
 namespace {
-enum class Input { valid, no_window, no_surface, surface_throws, surface_qi, texture_qi, null_texture,
+enum class Input { valid, no_window, no_surface, surface_throws, surface_unexpected, surface_qi, texture_qi, null_texture,
                    staging, map_denied, bad_mapping, client, origin_without_error, fallback, both_bounds,
-                   dwm_only, empty_client, invalid_bounds, extreme_origin, timestamp_throws, content_size_throws,
+                   dwm_only, empty_client, invalid_bounds, extreme_origin, timestamp_throws, timestamp_denied,
+                   timestamp_device_removed, content_size_throws,
                    wake_event, ro_init, dpi_init, device_create, activation, item_interop, create_item, closed_handler,
                    item_size, create_pool, arrived_handler, create_session, start_capture,
                    target_closed, closed_no_frame, closed_during_map, closed_during_publication, no_update, device_removed };
@@ -38,9 +49,15 @@ struct State {
     int created_devices = 0, released_devices = 0, released_contexts = 0, creations = 0, acquired_frames = 0;
     int width = 1, polls = 0;
     int drain_fixture = -1, discarded_frames = 0;
+    std::optional<int64_t> native_ticks;
+    uint64_t native_now_ns = 0;
     bool close_fails = false, queued_frame = false;
     std::atomic<DWORD>* worker_id = nullptr;
-    Event closed, arrived;
+    Event closed, arrived, on_wait;
+    uint64_t wait_elapsed = 0;
+    bool delay_budget_read = false;
+    uint64_t setup_delay_ns = 0;
+    int waits = 0;
     std::string teardown;
 } state;
 thread_local DWORD native_error = ERROR_BUSY;
@@ -130,11 +147,14 @@ struct Frame {
     void Close() { ++state.discarded_frames; }
     auto Surface() const {
         if (state.input == Input::surface_throws) throw NativeError{E_ACCESSDENIED};
+        if (state.input == Input::surface_unexpected) throw NativeError{E_UNEXPECTED};
         return ::Surface{};
     }
     auto SystemRelativeTime() const {
         if (state.input == Input::timestamp_throws) throw NativeError{E_UNEXPECTED};
-        return std::chrono::duration<int64_t, std::ratio<1, 10'000'000>>(state.acquired_frames);
+        if (state.input == Input::timestamp_denied) throw NativeError{E_ACCESSDENIED};
+        if (state.input == Input::timestamp_device_removed) throw NativeError{DXGI_ERROR_DEVICE_REMOVED};
+        return std::chrono::duration<int64_t, std::ratio<1, 10'000'000>>(state.native_ticks.value_or(state.acquired_frames));
     }
     auto ContentSize() const {
         if (state.input == Input::content_size_throws) throw NativeError{E_FAIL};
@@ -358,6 +378,20 @@ template<class T> struct com_ptr {
 }
 
 namespace current_probe {
+// Only substitute the relative timer and its elapsed clock. Keep the actual
+// native time policy, worker, frame lifetime and publication path.
+struct NativeWait {
+    NativeWait() {
+        state.wait_elapsed = state.delay_budget_read ? 5'000'000 : state.setup_delay_ns;
+    }
+    static uint64_t now() { return state.wait_elapsed; }
+    bool pause(uint64_t ticks) const {
+        ++state.waits;
+        state.wait_elapsed += ticks * 100;
+        if (state.on_wait) state.on_wait();
+        return true;
+    }
+};
 // Substitute native source lookup, not the base cache/replay or publication logic.
 namespace detail {
 bool resolve_source(const mws::CaptureTarget&, MaaWSFrameInfo& out, uint64_t&, MaaWSError&) {
@@ -383,6 +417,7 @@ struct TargetScreencapBase {
     std::optional<CaptureFrame> screencap();
     virtual bool validate_pending_frame(const CaptureFrame&);
     bool validate_window_lifetime() { return true; }
+    std::optional<CaptureFrame> sample_frame(bool defer_id);
     void invalidate_cache(const char* reason);
     void invalidate_session() { invalidate_cache("session"); ++capture_session_; }
 
@@ -414,14 +449,15 @@ struct FramePoolScreencap : TargetScreencapBase {
     MaaWSError foreground_error_ {};
     const MaaWSError& last_error() const { return foreground_error_; }
     std::pair<int, int> last_capture_size_ {};
+    uint64_t (*strict_native_now_ns_)() = nullptr;
     int64_t native_sample_time_ = 0;
     RECT captured_bounds_ {};
-    bool refreshing_cache_ = false;
+    bool idle_refresh_ = false;
     std::shared_ptr<std::atomic_bool> frame_ready_, source_closed_;
     ~FramePoolScreencap();
     void inactive();
     bool validate_pending_frame(const CaptureFrame&) override;
-    std::optional<CaptureFrame> screencap();
+    virtual std::optional<CaptureFrame> screencap();
     bool init();
     bool check_and_handle_size_changed();
     void uninit();
@@ -429,8 +465,10 @@ struct FramePoolScreencap : TargetScreencapBase {
     void try_disable_cursor() {}
     void try_include_secondary_windows() {}
     std::optional<Image> capture_image() override;
-    std::optional<Image> capture_on_worker();
-    std::optional<Image> read_frame_on_worker();
+    enum class ReadMode { Foreground, QueuedForeground, IdleRefresh };
+    std::optional<Image> capture_on_worker(ReadMode mode);
+    std::optional<Image> read_frame_on_worker(ReadMode mode);
+    bool validate_native_time(uint64_t stamp, ReadMode mode);
     bool report_closed_item();
     bool init_texture(winrt::com_ptr<Texture>);
 };
@@ -591,16 +629,26 @@ static bool check_closed_on_cached_queue() {
     return ok;
 }
 
-static bool check_closed_during_publication() {
+static bool check_closed_during_publication(bool strict = false) {
     state = {Input::closed_during_publication};
     current_probe::FramePoolScreencap capture;
     std::lock_guard lock(capture.capture_mutex_);
     capture.cache_timeout_ = true;
+    if (strict) {
+        capture.operation_ = std::make_shared<mws::CaptureOperation>();
+        capture.operation_->max_native_sample_age_ns = 100;
+        capture.operation_->native_now_ns = []() -> uint64_t { return 100; };
+        state.native_ticks = 1;
+    }
     const auto frame = capture.screencap();
     const bool ok = !frame && error_matches(capture.last_error(), MAA_WS_TARGET_CHANGED, "closed") &&
         !capture.cached_frame_ && state.maps == 1 && state.unmaps == 1 && state.teardown == "csap";
     if (!ok) std::fprintf(stderr, "Closed at publication: frame=%d code=%u cached=%d teardown=%s\n",
         bool(frame), capture.last_error().code, capture.cached_frame_.has_value(), state.teardown.c_str());
+    if (strict && capture.next_sample_) {
+        std::fprintf(stderr, "closed before publication consumed sample=%llu\n", capture.next_sample_);
+        return false;
+    }
     return ok;
 }
 
@@ -616,6 +664,65 @@ static bool wait_for_idle_poll(current_probe::FramePoolScreencap& capture, int b
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     } while (std::chrono::steady_clock::now() < deadline);
     return false;
+}
+
+// The foreground operation is already bound when the worker wins the lock.
+// One nanosecond cannot cover a readback: the old cache must survive.
+static bool check_bound_library_age() {
+    state = {Input::valid};
+    current_probe::FramePoolScreencap capture;
+    int before;
+    {
+        std::lock_guard lock(capture.capture_mutex_);
+        capture.cache_timeout_ = true;
+        if (!capture.screencap() || !state.arrived) return false;
+        capture.operation_ = std::make_shared<mws::CaptureOperation>();
+        capture.operation_->max_sample_age_ns = 1;
+        before = state.polls;
+        state.pixel[0] = 42;
+        state.queued_frame = true;
+        state.arrived();
+    }
+    if (!wait_for_idle_poll(capture, before)) return false;
+    std::lock_guard lock(capture.capture_mutex_);
+    if (!capture.cached_frame_ || state.maps != 2) return false;
+    const auto& cached = *capture.cached_frame_;
+    std::fprintf(stderr, "library-only cache sample=%llu marker=%u\n", cached.sample.sample_id, cached.image.data[0]);
+    return cached.sample.sample_id == 1 && cached.image.data[0] == 9;
+}
+
+static bool check_extension_thread(bool strict) {
+    struct Extension final : current_probe::FramePoolScreencap {
+        const DWORD caller = GetCurrentThreadId();
+        std::atomic<int> host{0}, worker{0};
+        std::optional<CaptureFrame> screencap() override {
+            ++(GetCurrentThreadId() == caller ? host : worker);
+            return FramePoolScreencap::screencap();
+        }
+    };
+    state = {Input::valid};
+    Extension capture;
+    int before;
+    {
+        std::lock_guard lock(capture.capture_mutex_);
+        capture.cache_timeout_ = true;
+        if (strict) {
+            capture.operation_ = std::make_shared<mws::CaptureOperation>();
+            capture.operation_->max_native_sample_age_ns = 1'000;
+            capture.operation_->native_now_ns = []() -> uint64_t { return 11'000; };
+        }
+        state.native_ticks = 100;
+        if (!capture.screencap() || !state.arrived) return false;
+        before = state.polls;
+        state.native_ticks = 110;
+        state.queued_frame = true;
+        state.arrived();
+    }
+    if (!wait_for_idle_poll(capture, before)) return false;
+    std::lock_guard lock(capture.capture_mutex_);
+    std::fprintf(stderr, "extension strict=%d host=%d worker=%d\n", strict, capture.host.load(), capture.worker.load());
+    return capture.host == 1 && capture.worker == 0 && capture.cached_frame_ &&
+           capture.cached_frame_->sample.sample_id == 2 && capture.cached_frame_->sample.native_sampled_at_ns == 11'000;
 }
 
 static bool check_idle_refresh_replay() {
@@ -669,6 +776,410 @@ static bool check_idle_refresh_replay() {
         state.maps == 2 && state.unmaps == 2 && state.creations == 1 && capture.last_error().code == MAA_WS_OK;
     if (!ok) std::fputs("Idle refresh: replay did not preserve latest pixels, sample identity, or buffer ownership\n", stderr);
     return ok;
+}
+
+static uint64_t read_native_now_ns() { return state.native_now_ns; }
+
+static std::optional<CaptureFrame> seed_strict_cache(current_probe::FramePoolScreencap& capture) {
+    capture.cache_timeout_ = true;
+    capture.operation_ = std::make_shared<mws::CaptureOperation>();
+    capture.operation_->max_native_sample_age_ns = 1'000;
+    capture.operation_->native_now_ns = read_native_now_ns;
+    state.native_now_ns = 10'001;
+    state.native_ticks = 100;
+    return capture.screencap();
+}
+
+static bool check_strict_native_read_error(Input input, uint32_t expected_code, uint32_t operation_stage,
+                                           uint32_t expected_stage, const char* step, HRESULT native) {
+    state = {Input::valid};
+    current_probe::FramePoolScreencap capture;
+    std::lock_guard lock(capture.capture_mutex_);
+    const auto first = seed_strict_cache(capture);
+    if (!first || !state.arrived || !capture.cached_frame_ || first->sample.native_sampled_at_ns != 10'000) return false;
+
+    // Force the queued read to run in this operation. The 1 ns old cached
+    // sample would otherwise be eligible for replay if treated as a timeout.
+    const auto polls_before = state.polls;
+    capture.operation_->stage = operation_stage;
+    state.input = input;
+    state.queued_frame = true;
+    state.arrived();
+    const auto rejected = capture.screencap();
+    const auto& error = capture.last_error();
+    const bool ok = !rejected && error.code == expected_code && error.stage == expected_stage &&
+        error.method == MAA_WS_METHOD_FRAMEPOOL && error.native_code == native &&
+        std::strcmp(error.native_domain, "HRESULT") == 0 && std::strstr(error.message, step) &&
+        state.polls == polls_before + 1 && state.maps == 1 && state.unmaps == 1;
+    if (!ok) std::fprintf(stderr,
+        "Strict FramePool %s: frame=%d code=%u stage=%u method=%llu native=%lld domain=%s message=%s polls=%d map/unmap=%d/%d\n",
+        step, bool(rejected), error.code, error.stage, static_cast<unsigned long long>(error.method),
+        static_cast<long long>(error.native_code), error.native_domain, error.message,
+        state.polls - polls_before, state.maps, state.unmaps);
+    return ok;
+}
+
+static bool check_missing_native_time() {
+    return check_strict_native_read_error(Input::timestamp_throws, MAA_WS_STALE_FRAME,
+        MAA_WS_STAGE_CONNECT, MAA_WS_STAGE_CONNECT, "SystemRelativeTime", E_UNEXPECTED);
+}
+
+static bool check_invalid_native_timestamp_with_cache(int64_t invalid_ticks) {
+    state = {Input::valid};
+    current_probe::FramePoolScreencap capture;
+    std::lock_guard lock(capture.capture_mutex_);
+    const auto first = seed_strict_cache(capture);
+    if (!first || !state.arrived || first->sample.native_sampled_at_ns != 10'000) return false;
+
+    // The valid cached frame is just 1 ns old. Invalid evidence in the
+    // explicitly queued foreground read must not turn into a cacheable timeout.
+    state.native_ticks = invalid_ticks;
+    state.queued_frame = true;
+    state.arrived();
+    const auto invalid = capture.screencap();
+    const auto& error = capture.last_error();
+    const bool rejected = !invalid && error.code == MAA_WS_STALE_FRAME &&
+        error.stage == MAA_WS_STAGE_CAPTURE && error.method == MAA_WS_METHOD_FRAMEPOOL;
+    if (!rejected) std::fprintf(stderr, "FramePool invalid native ticks %lld: frame=%d code=%u message=%s\n",
+        static_cast<long long>(invalid_ticks), bool(invalid), error.code, error.message);
+    return rejected;
+}
+
+static bool wait_log_observed = false;
+static void fail_wait_log(mws::LogLevel, const std::string& message) {
+    if (message.find("event=native_wait") != std::string::npos) {
+        wait_log_observed = true;
+        throw std::runtime_error("host log sink failure");
+    }
+}
+
+static bool check_native_wait(uint64_t lead) {
+    state = {Input::valid};
+    current_probe::FramePoolScreencap capture;
+    capture.operation_ = std::make_shared<mws::CaptureOperation>();
+    capture.operation_->max_native_sample_age_ns = 1;
+    capture.operation_->native_now_ns = read_native_now_ns;
+    state.native_ticks = 100'000;
+    state.native_now_ns = 10'000'000 - lead;
+    state.on_wait = [lead] { if (state.wait_elapsed >= lead) state.native_now_ns = 10'000'000; };
+    capture.diagnostics_ = true;
+    wait_log_observed = false;
+    auto sink = std::exchange(mws::g_log_sink, fail_wait_log);
+    auto frame = capture.screencap();
+    mws::g_log_sink = sink;
+    if (!wait_log_observed) return false;
+    const bool ok = frame && frame->sample.native_sampled_at_ns == 10'000'000 &&
+                    frame->sample.sample_id == 1 && state.maps == 1 && state.waits == (lead == 1 ? 1 : 5);
+    if (!ok) std::fprintf(stderr, "lead=%llu waits=%d maps=%d error=%s\n", lead, state.waits, state.maps, capture.last_error().message);
+    return ok;
+}
+
+// The worker is descheduled after reading QPC, before it can arm the timer.
+static bool check_preempted_arrival(uint64_t age, uint32_t expected) {
+    state = {Input::valid};
+    current_probe::FramePoolScreencap capture;
+    auto op = capture.operation_ = std::make_shared<mws::CaptureOperation>();
+    op->max_native_sample_age_ns = 3'000'000;
+    state.native_ticks = 120'000;
+    state.native_now_ns = 12'000'000 + age;
+    state.delay_budget_read = true;
+    op->native_now_ns = []() -> uint64_t { return state.wait_elapsed ? state.native_now_ns : 10'000'000; };
+    auto frame = capture.screencap();
+    const auto& error = capture.last_error();
+    std::fprintf(stderr, "preempted age=%llu code=%u waits=%d maps=%d %s\n", age, error.code, state.waits, state.maps, error.message);
+    if (state.waits || error.code != expected) return false;
+    if (expected == MAA_WS_OK) return frame && state.maps == 1 && frame->sample.native_sampled_at_ns == 12'000'000;
+    return !frame && !state.maps && std::strcmp(error.message, "Native sample is too old") == 0;
+}
+
+static bool check_partial_preemption(uint64_t pause_ns, int expected_waits) {
+    state = {Input::valid};
+    current_probe::FramePoolScreencap capture;
+    auto op = capture.operation_ = std::make_shared<mws::CaptureOperation>();
+    state.native_ticks = 120'000;
+    state.setup_delay_ns = pause_ns;
+    op->max_native_sample_age_ns = 1'500'000;
+    op->native_now_ns = []() -> uint64_t { return 10'000'000 + state.wait_elapsed; };
+    auto frame = capture.screencap();
+    std::fprintf(stderr, "setup=%llu elapsed=%llu waits=%d code=%u\n", pause_ns, state.wait_elapsed, state.waits, capture.last_error().code);
+    return frame && frame->sample.native_sampled_at_ns == 12'000'000 && state.waits == expected_waits &&
+           state.wait_elapsed == std::max<uint64_t>(pause_ns, 2'000'000) && state.maps == 1;
+}
+
+static bool check_preempted_interruption(uint32_t expected) {
+    state = {Input::valid};
+    current_probe::FramePoolScreencap capture;
+    auto op = capture.operation_ = std::make_shared<mws::CaptureOperation>();
+    mws::CaptureCancellationTestAccess::arm(*op);
+    op->max_native_sample_age_ns = 3'000'000;
+    state.native_ticks = 120'000;
+    state.delay_budget_read = true;
+    state.on_wait = [&] {
+        if (expected == MAA_WS_CANCELLED) op->cancellation->request();
+        else if (expected == MAA_WS_DEADLINE_EXCEEDED) op->deadline_ns = 0;
+        else state.closed();
+    };
+    op->native_now_ns = []() -> uint64_t {
+        if (!state.wait_elapsed) return 10'000'000;
+        state.on_wait(); // Interrupt during the final read, not during a timer pause.
+        return 15'000'000;
+    };
+    return !capture.screencap() && capture.last_error().code == expected && !state.waits && !state.maps;
+}
+
+struct WaitScenario {
+    const char* name;
+    uint32_t error;
+    int waits;
+    void (*on_wait)(mws::CaptureOperation&);
+    const char* message = nullptr;
+    int64_t ticks = 110'000;
+    uint64_t now = 10'000'000;
+    bool queued = false;
+    uint64_t limit = 100;
+    bool preempted = false;
+};
+static const WaitScenario scenarios[] = {
+    {"distant", MAA_WS_STALE_FRAME, 0, nullptr, "FramePool native lead exceeds wait budget", 160'000, 10'999'999},
+    {"stopped", MAA_WS_STALE_FRAME, 5, nullptr, "FramePool native wait expired"},
+    {"preempted", MAA_WS_STALE_FRAME, 0, nullptr, "FramePool native wait expired", 110'000, 10'000'000, false, 100, true},
+    {"backwards", MAA_WS_STALE_FRAME, 1, [](auto&) { --state.native_now_ns; }, "FramePool native clock moved backwards"},
+    {"missing", MAA_WS_STALE_FRAME, 1, [](auto&) { state.native_now_ns = 0; }, "Native clock is unavailable"},
+    {"late", MAA_WS_STALE_FRAME, 1, [](auto&) { state.native_now_ns = 11'000'101; }, "Native sample is too old"},
+    {"cancel", MAA_WS_CANCELLED, 1, [](auto& op) { op.cancellation->request(); }},
+    {"deadline", MAA_WS_DEADLINE_EXCEEDED, 1, [](auto& op) { op.deadline_ns = 0; }},
+    {"closed", MAA_WS_TARGET_CHANGED, 1, [](auto&) { state.closed(); }},
+    {"queued", MAA_WS_OK, 1, [](auto&) { state.native_now_ns = 11'000'000; }, nullptr, 110'000, 10'000'000, true},
+    {"disabled", MAA_WS_OK, 0, nullptr, nullptr, 110'000, 10'000'000, false, 0},
+};
+static bool check_wait_outcome(const WaitScenario& test) {
+    state = {Input::valid};
+    current_probe::FramePoolScreencap capture;
+    std::lock_guard lock(capture.capture_mutex_);
+    auto op = capture.operation_ = std::make_shared<mws::CaptureOperation>();
+    op->max_native_sample_age_ns = test.limit;
+    op->native_now_ns = read_native_now_ns;
+    mws::CaptureCancellationTestAccess::arm(*op);
+    capture.cache_timeout_ = true;
+    state.native_now_ns = 10'000'000;
+    state.native_ticks = 100'000;
+    auto seed = capture.screencap();
+    if (!seed || !state.arrived) return false;
+    state.delay_budget_read = test.preempted;
+    state.native_ticks = test.ticks;
+    state.native_now_ns = test.now;
+    if (test.queued) { state.queued_frame = true; state.arrived(); }
+    if (test.on_wait) state.on_wait = [&] { test.on_wait(*op); };
+    const auto polls = state.polls;
+    auto result = capture.screencap();
+    if (state.waits != test.waits) { std::fprintf(stderr, "%s waits=%d expected=%d\n", test.name, state.waits, test.waits); return false; }
+    if (test.error == MAA_WS_OK)
+        return result && result->sample.native_sampled_at_ns == 11'000'000 && result->sample.sample_id == 2 &&
+               (!test.queued || state.polls == polls + 1);
+    if (result || capture.last_error().code != test.error || state.maps != 1) return false;
+    if (test.message && std::strcmp(capture.last_error().message, test.message)) return false;
+    if (test.error != MAA_WS_STALE_FRAME) return true;
+    if (!capture.cached_frame_ || capture.cached_frame_->sample.sample_id != 1) return false;
+    state.native_ticks = 105'000;
+    state.native_now_ns = 10'500'000;
+    auto recovered = capture.screencap();
+    return recovered && recovered->sample.sample_id == 2 && recovered->sample.native_sampled_at_ns == 10'500'000;
+}
+
+static bool check_future_native_recovery(bool background) {
+    state = {Input::valid};
+    current_probe::FramePoolScreencap capture;
+    std::lock_guard lock(capture.capture_mutex_);
+    capture.operation_ = std::make_shared<mws::CaptureOperation>();
+    capture.operation_->max_native_sample_age_ns = 100;
+    capture.operation_->native_now_ns = read_native_now_ns;
+    state.native_now_ns = 10'000;
+    capture.cache_timeout_ = background;
+    if (background) {
+        state.native_ticks = 99;
+        if (!capture.screencap()) return false;
+    }
+    state.native_ticks = 200; // A future sample must not advance the duplicate watermark.
+    if (background) {
+        auto operation = std::exchange(capture.operation_, nullptr);
+        state.queued_frame = true;
+        current_probe::IdleRefreshScope refresh(capture.idle_refresh_);
+        const auto invalid = capture.screencap();
+        capture.operation_ = operation;
+        if (invalid || state.waits) {
+            std::fprintf(stderr, "FramePool background future frame=%d waits=%d\n", bool(invalid), state.waits);
+            return false;
+        }
+    } else if (capture.screencap() || capture.last_error().code != MAA_WS_STALE_FRAME) return false;
+    state.native_ticks = 100;
+    state.queued_frame = true;
+    state.arrived();
+    auto valid = capture.screencap();
+    if (!valid) std::fprintf(stderr, "FramePool recovery after future: code=%u %s\n",
+                             capture.last_error().code, capture.last_error().message);
+    return valid && valid->sample.native_sampled_at_ns == 10'000;
+}
+
+static bool check_duplicate_after_expiry() {
+    state = {Input::valid};
+    current_probe::FramePoolScreencap capture;
+    auto op = capture.operation_ = std::make_shared<mws::CaptureOperation>();
+    op->max_native_sample_age_ns = 100;
+    op->native_now_ns = read_native_now_ns;
+    state.native_ticks = 100;
+    state.native_now_ns = 10'000;
+    if (!capture.screencap()) return false;
+    state.native_now_ns = 10'101;
+    if (capture.screencap()) return false;
+    std::fprintf(stderr, "expired duplicate code=%u maps=%d\n", capture.last_error().code, state.maps);
+    return capture.last_error().code == MAA_WS_TIMEOUT && state.maps == 1 && state.waits == 0;
+}
+
+static bool check_idle_operation_isolation(bool close) {
+    state = {Input::valid};
+    current_probe::FramePoolScreencap capture;
+    auto op = std::make_shared<mws::CaptureOperation>();
+    op->max_native_sample_age_ns = 100;
+    op->native_now_ns = read_native_now_ns;
+    int before;
+    {
+        std::lock_guard lock(capture.capture_mutex_);
+        if (!seed_strict_cache(capture)) return false;
+        capture.operation_ = op;
+        op->deadline_ns = 0;
+        state.native_ticks = 110;
+        state.native_now_ns = 11'000;
+        if (close) state.input = Input::closed_during_publication;
+        before = state.polls;
+        state.queued_frame = true;
+        state.arrived();
+    }
+    if (!wait_for_idle_poll(capture, before)) return false;
+    std::lock_guard lock(capture.capture_mutex_);
+    if (capture.operation_ != op || capture.last_error().code != MAA_WS_OK || state.waits) return false;
+    if (close) return !capture.cached_frame_ && capture.next_sample_ == 1 && state.teardown == "csap";
+    return capture.cached_frame_ && capture.cached_frame_->sample.sample_id == 2 &&
+           !capture.screencap() && capture.last_error().code == MAA_WS_DEADLINE_EXCEEDED;
+}
+
+static bool check_bound_idle_identity() {
+    state = {Input::valid};
+    current_probe::FramePoolScreencap capture;
+    int before;
+    {
+        std::lock_guard lock(capture.capture_mutex_);
+        if (!seed_strict_cache(capture)) return false;
+        // The Manager has bound the next operation but not started capture.
+        capture.operation_ = std::make_shared<mws::CaptureOperation>(*capture.operation_);
+        state.native_ticks = 110;
+        state.native_now_ns = 11'000;
+        before = state.polls;
+        state.queued_frame = true;
+        state.arrived();
+    }
+    if (!wait_for_idle_poll(capture, before)) return false;
+    std::lock_guard lock(capture.capture_mutex_);
+    state.input = Input::no_update;
+    auto replay = capture.screencap();
+    if (!replay || replay->sample.flags != MAA_WS_SAMPLE_REUSED || replay->sample.native_sampled_at_ns != 11'000) return false;
+    state.input = Input::valid;
+    state.saw_no_frame = false;
+    state.native_ticks = 120;
+    state.native_now_ns = 12'000;
+    state.queued_frame = true;
+    state.arrived();
+    auto next = capture.screencap();
+    if (!next || next->sample.native_sampled_at_ns != 12'000) return false;
+    std::fprintf(stderr, "bound idle replay=%llu new=%llu\n", replay->sample.sample_id, next->sample.sample_id);
+    return replay->sample.sample_id == 2 && next->sample.sample_id == 3 && next->sample.flags == MAA_WS_SAMPLE_NEW;
+}
+
+static bool check_native_age_and_refresh(bool late) {
+    state = {Input::valid};
+    current_probe::FramePoolScreencap capture;
+    constexpr uint64_t limit_ns = 1'000, first_ns = 10'000, refreshed_ns = 12'000;
+    const auto operation = std::make_shared<mws::CaptureOperation>();
+    operation->max_native_sample_age_ns = limit_ns;
+    operation->native_now_ns = read_native_now_ns;
+    std::optional<CaptureFrame> first;
+    int before;
+    {
+        std::lock_guard lock(capture.capture_mutex_);
+        capture.cache_timeout_ = true;
+        state.native_ticks = 100;
+        state.native_now_ns = first_ns + limit_ns;
+        capture.operation_ = operation;
+        first = capture.screencap();
+        if (!first || first->sample.native_sampled_at_ns != first_ns ||
+            first->sample.native_clock != MAA_WS_NATIVE_CLOCK_WINDOWS_QPC ||
+            first->sample.flags != MAA_WS_SAMPLE_NEW || !state.arrived) return false;
+
+        // A second frame with the same timestamp is not a new image. Keep the
+        // queued delivery under the foreground lock so idle refresh can't race it.
+        before = state.polls;
+        state.pixel[0] = 55;
+        state.queued_frame = true;
+        state.arrived();
+        const auto duplicate = capture.screencap();
+        if (!duplicate || duplicate->sample.flags != MAA_WS_SAMPLE_REUSED ||
+            duplicate->sample.sample_id != first->sample.sample_id || duplicate->sample.native_sampled_at_ns != first_ns ||
+            duplicate->image.data[0] != 9 || state.maps != 1 || state.polls <= before) return false;
+
+        ++state.native_now_ns;
+        state.input = Input::no_update;
+        if (capture.screencap() || capture.last_error().code != MAA_WS_STALE_FRAME ||
+            capture.last_error().stage != MAA_WS_STAGE_CAPTURE || capture.last_error().method != MAA_WS_METHOD_FRAMEPOOL)
+            return false;
+
+        // Idle refresh has no caller operation. A later operation must still
+        // check the exact native timestamp stored with those refreshed pixels.
+        capture.operation_.reset();
+        before = state.polls;
+        state.input = Input::valid;
+        state.native_ticks = 120;
+        state.native_now_ns = refreshed_ns; // The worker observes this present before foreground reuse.
+        state.pixel[0] = 42;
+        state.queued_frame = true;
+        state.arrived();
+    }
+    if (!wait_for_idle_poll(capture, before)) return false;
+    std::lock_guard lock(capture.capture_mutex_);
+    capture.operation_ = operation;
+    state.input = Input::no_update;
+    state.native_now_ns = refreshed_ns + limit_ns;
+    const auto replay = capture.screencap();
+    if (!replay || replay->sample.flags != MAA_WS_SAMPLE_REUSED || replay->sample.sample_id <= first->sample.sample_id ||
+        replay->sample.session_id != first->sample.session_id || replay->sample.native_sampled_at_ns != refreshed_ns ||
+        replay->sample.native_clock != MAA_WS_NATIVE_CLOCK_WINDOWS_QPC ||
+        replay->sample.protected_content_status != MAA_WS_PROTECTED_CONTENT_UNKNOWN ||
+        replay->image.data[0] != 42 || first->image.data[0] != 9 || state.maps != 2 || state.unmaps != 2) return false;
+
+    ++state.native_now_ns;
+    if (capture.screencap() || capture.last_error().code != MAA_WS_STALE_FRAME) return false;
+
+    // A newer frame can still be too old in QPC time; a subsequent fresh one
+    // must recover without taking on the rejected sample's metadata or pixels.
+    state.input = Input::valid;
+    state.native_ticks = 130;
+    state.native_now_ns = late ? 14'000 : 14'001;
+    if (late) operation->native_now_ns = [] { return state.native_now_ns + (state.maps == 3 ? 1 : 0); };
+    state.queued_frame = true;
+    state.arrived();
+    if (capture.screencap() || capture.last_error().code != MAA_WS_STALE_FRAME) return false;
+    const auto watermark = capture.native_sample_time_;
+    const int maps = state.maps;
+    const bool preserved = capture.cached_frame_ && capture.cached_frame_->sample.sample_id == replay->sample.sample_id;
+    state.native_ticks = 140;
+    state.native_now_ns = 14'001;
+    state.pixel[0] = 81;
+    state.queued_frame = true;
+    state.arrived();
+    const auto recovered = capture.screencap();
+    if (recovered) std::fprintf(stderr, "rejected late=%d maps=%d watermark=%lld ids=%llu->%llu\n", late, maps,
+                                 watermark, replay->sample.sample_id, recovered->sample.sample_id);
+    return maps == (late ? 3 : 2) && watermark == 120 && preserved && recovered &&
+        recovered->sample.flags == MAA_WS_SAMPLE_NEW && recovered->sample.sample_id == replay->sample.sample_id + 1 &&
+        recovered->sample.native_sampled_at_ns == 14'000 && recovered->image.data[0] == 81 && capture.last_error().code == MAA_WS_OK;
 }
 
 static bool check_idle_refresh_failure(Input input, uint32_t code, const char* step, HRESULT native, bool tears_down) {
@@ -811,6 +1322,7 @@ static bool check_drain_budget(int queued) {
 }
 
 int main(int argc, char** argv) {
+    if (argc == 2 && std::strcmp(argv[1], "missing-native-time") == 0) return check_missing_native_time() ? 0 : 1;
     if (argc == 2 && std::strcmp(argv[1], "drain-budget") == 0) {
         const bool below = check_drain_budget(15);
         const bool exact = check_drain_budget(16);
@@ -862,7 +1374,51 @@ int main(int argc, char** argv) {
     ok &= check_closed_with_queued_frame(Input::closed_during_map, 2);
     ok &= check_closed_on_cached_queue();
     ok &= check_closed_during_publication();
+    ok &= check_closed_during_publication(true);
+    ok &= check_bound_library_age();
+    ok &= check_extension_thread(false);
+    ok &= check_extension_thread(true);
     ok &= check_idle_refresh_replay();
+    for (const auto& test : scenarios) {
+        if (!check_wait_outcome(test)) { std::fprintf(stderr, "failed wait case %s\n", test.name); ok = false; }
+    }
+    for (uint64_t remaining : {1, 99, 100, 101, 999999, 1000000}) {
+        auto ticks = current_probe::timer_ticks(5'000'000, remaining);
+        if (ticks != remaining / 100) {
+            std::fprintf(stderr, "timer budget=%llu requested=%llu\n", remaining, ticks * 100);
+            ok = false;
+        }
+    }
+    for (auto code : {MAA_WS_CANCELLED, MAA_WS_DEADLINE_EXCEEDED, MAA_WS_TARGET_CHANGED})
+        ok &= check_preempted_interruption(code);
+    ok &= check_partial_preemption(3'000'000, 0);
+    ok &= check_partial_preemption(1'800'000, 1);
+    ok &= check_preempted_arrival(3'000'000, MAA_WS_OK);
+    ok &= check_preempted_arrival(3'000'001, MAA_WS_STALE_FRAME);
+    ok &= check_native_wait(1);
+    ok &= check_native_wait(5'000'000);
+    ok &= check_future_native_recovery(false);
+    ok &= check_future_native_recovery(true);
+    ok &= check_missing_native_time();
+    ok &= check_strict_native_read_error(Input::timestamp_throws, MAA_WS_STALE_FRAME,
+        MAA_WS_STAGE_CAPTURE, MAA_WS_STAGE_CAPTURE, "SystemRelativeTime", E_UNEXPECTED);
+    ok &= check_strict_native_read_error(Input::timestamp_denied, MAA_WS_PERMISSION_DENIED,
+        MAA_WS_STAGE_CAPTURE, MAA_WS_STAGE_CAPTURE, "SystemRelativeTime", E_ACCESSDENIED);
+    ok &= check_strict_native_read_error(Input::timestamp_device_removed, MAA_WS_CAPTURE_FAILED,
+        MAA_WS_STAGE_CAPTURE, MAA_WS_STAGE_CAPTURE, "SystemRelativeTime", DXGI_ERROR_DEVICE_REMOVED);
+    ok &= check_strict_native_read_error(Input::surface_unexpected, MAA_WS_CAPTURE_FAILED,
+        MAA_WS_STAGE_CAPTURE, MAA_WS_STAGE_CAPTURE, "Surface", E_UNEXPECTED);
+    ok &= check_invalid_native_timestamp_with_cache(0);
+    ok &= check_invalid_native_timestamp_with_cache(-1);
+    ok &= check_duplicate_after_expiry();
+    ok &= check_bound_idle_identity();
+    ok &= check_idle_operation_isolation(false);
+    ok &= check_idle_operation_isolation(true);
+    ok &= check_native_age_and_refresh(true);
+    if (!check_native_age_and_refresh(false)) {
+        std::fputs("FramePool duplicate/refresh native age check failed\n", stderr);
+        ok = false;
+    }
     ok &= check_idle_refresh_failure(Input::target_closed, MAA_WS_TARGET_CHANGED, "closed", S_OK, true);
     ok &= check_idle_refresh_failure(Input::map_denied, MAA_WS_PERMISSION_DENIED, "Map", E_ACCESSDENIED, false);
     ok &= check_idle_refresh_failure(Input::device_removed, MAA_WS_CAPTURE_FAILED, "device was lost", DXGI_ERROR_DEVICE_REMOVED, true);

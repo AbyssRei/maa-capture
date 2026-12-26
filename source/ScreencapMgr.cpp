@@ -1,4 +1,4 @@
-#include "maa-capture/ScreencapMgr.h"
+#include "CandidateMethods.hpp"
 #include <chrono>
 #include <algorithm>
 #include "maa-capture/Logger.h"
@@ -80,8 +80,12 @@ ScreencapMgr::~ScreencapMgr() { try { inactive(); } catch (...) {} }
 static bool ready_to_commit(ScreencapBase& unit, const CaptureFrame& frame,
                             const CaptureOperation& operation, MaaWSError& error)
 {
-    if (frame.source.method != MAA_WS_METHOD_PIPEWIRE) return true;
-    if (!unit.validate_pending_frame(frame)) {
+    // Unbinding can itself consume the last of the native age budget, even
+    // when the image was acceptable before unbinding. Preserve legacy timing
+    // for non-stream callers that did not opt into the native policy.
+    const bool stream = frame.source.method == MAA_WS_METHOD_PIPEWIRE;
+    if (!stream && !operation.max_native_sample_age_ns) return true;
+    if (stream && !unit.validate_pending_frame(frame)) {
         error = unit.last_error();
         error.stage = operation.stage;
         return false;
@@ -89,9 +93,16 @@ static bool ready_to_commit(ScreencapBase& unit, const CaptureFrame& frame,
     return operation.accepts(frame, error);
 }
 
+#ifdef MWS_TEST_NATIVE_AGE_CLOCK
+uint64_t test_native_now_ns();
+#endif
 std::shared_ptr<CaptureOperation> ScreencapMgr::begin_operation(uint32_t stage) {
     auto operation = std::make_shared<CaptureOperation>();
     operation->stage = stage; operation->policy_flags = options_.policy.flags; operation->max_sample_age_ns = options_.policy.max_sample_age_ns;
+    operation->max_native_sample_age_ns = options_.policy.max_native_sample_age_ns;
+#ifdef MWS_TEST_NATIVE_AGE_CLOCK
+    operation->native_now_ns = test_native_now_ns;
+#endif
     operation->limit(stage == MAA_WS_STAGE_CONNECT ? options_.policy.connect_timeout_ns : options_.policy.capture_timeout_ns);
     if (stage == MAA_WS_STAGE_CONNECT) operation->limit(options_.policy.first_frame_timeout_ns);
     operation->cancellation = cancellation_; operation_epoch_ += 2;
@@ -176,23 +187,17 @@ bool ScreencapMgr::validate_custom_frame(CaptureFrame& frame, uint32_t stage) {
 }
 void ScreencapMgr::build_builtin_units() {
     if (options_.target.type == MAA_WS_TARGET_CUSTOM) return;
-    uint64_t enabled = options_.methods;
-    if (!enabled) for (uint64_t bit = 1; bit <= Method_ScreenCaptureKit; bit <<= 1) {
-        MaaWSMethodCapabilities i {}; MaaWSError e {};
-        method_capabilities(bit, i, e);
-        const bool matching = options_.target.type == MAA_WS_TARGET_PIPEWIRE ? bit == Method_PipeWire
-            : options_.target.type == MAA_WS_TARGET_WLR ? bit == Method_Wlr : (i.scopes & target_scope(options_.target)) != 0;
-        if (i.available && matching) enabled |= bit;
-    }
+    const auto methods = detail::candidate_methods(options_);
+    const auto enabled = methods.enabled;
     const auto& t = options_.target;
     const auto add = [&](uint64_t flag, auto create) {
-        if (!(enabled & flag) || units_.contains(method_name(flag))) return;
-        if (options_.policy.flags & MAA_WS_POLICY_STRICT_BACKGROUND) {
-            MaaWSMethodBehavior behavior {}; MaaWSError error {}; method_behavior(flag,behavior,error);
-            if (!(behavior.flags & MAA_WS_BEHAVIOR_NO_ACTIVATE)) {
-                if (options_.policy.flags & MAA_WS_POLICY_DIAGNOSTICS) LogDebug << "event=candidate_rejected method=" << flag << " reason=may_activate";
-                return;
+        if (!(methods.authorized & flag) || units_.contains(method_name(flag))) return;
+        if (!(enabled & flag)) {
+            if (options_.policy.flags & MAA_WS_POLICY_DIAGNOSTICS) {
+                const bool no_clock = options_.policy.max_native_sample_age_ns && !(flag & detail::native_age_methods);
+                LogDebug << "event=candidate_rejected method=" << flag << " reason=" << (no_clock ? "native_age" : "may_activate");
             }
+            return;
         }
         units_[method_name(flag)] = create();
     };
@@ -311,8 +316,11 @@ bool ScreencapMgr::connect() {
         }
         if (trial_duration) *trial_duration = std::chrono::steady_clock::now() - start;
         if (!attempt.unbind(!frame)) frame.reset();
-        if (frame && (!operation->check(error_, frame->source.method) ||
-                      !ready_to_commit(*unit, *frame, *operation, error_))) frame.reset();
+        // Strict age checks give an interruption during unbind priority even
+        // after rejection. Legacy callers retain the rejected candidate's error.
+        if ((frame || operation->max_native_sample_age_ns) &&
+            (!operation->check(error_, frame ? frame->source.method : error_.method) ||
+             (frame && !ready_to_commit(*unit, *frame, *operation, error_)))) frame.reset();
         if (frame && !trial_duration) {
             attempt.commit(std::move(selected_name), std::move(*frame));
             return true;
@@ -343,15 +351,15 @@ bool ScreencapMgr::connect() {
 std::optional<CaptureFrame> ScreencapMgr::screencap() {
     if (!connected_ || !selected_) { fail(capture_error(MAA_WS_INVALID_STATE, MAA_WS_STAGE_CAPTURE, "Manager is not connected")); return {}; }
     auto operation = begin_operation(MAA_WS_STAGE_CAPTURE); OperationGuard operation_guard {*this};
+    const bool strict_native_age = operation->max_native_sample_age_ns != 0;
     bool operation_interrupted = false;
     const auto check_operation = [&](uint64_t method = 0) {
         operation_interrupted = !operation->check(error_, method);
         return !operation_interrupted;
     };
-    const auto take = [&]() -> std::optional<CaptureFrame> {
+    const auto take = [&](bool& connection_frame) -> std::optional<CaptureFrame> {
         selected_->set_operation(operation);
         std::optional<CaptureFrame> frame;
-        bool connection_frame = false;
         bool pending_layout_changed = false;
         if (pending_frame_) {
             auto pending = std::move(*pending_frame_); pending_frame_.reset();
@@ -362,6 +370,8 @@ std::optional<CaptureFrame> ScreencapMgr::screencap() {
             if (valid && operation->accepts(pending, freshness)) {
                 connection_frame = true;
                 frame = std::move(pending);
+            } else if (strict_native_age && freshness.code == MAA_WS_STALE_FRAME) {
+                operation->rejected_pending_sample = CaptureOperation::SampleIdentity::of(pending);
             }
         }
         if (!frame) {
@@ -381,6 +391,9 @@ std::optional<CaptureFrame> ScreencapMgr::screencap() {
         if (!validate_custom_frame(*frame, MAA_WS_STAGE_CAPTURE)) return {};
         if (connection_frame) frame->sample.flags |= MAA_WS_SAMPLE_CONNECT_PENDING;
         if (options_.target.type == MAA_WS_TARGET_CUSTOM) frame->image = frame->image.clone();
+        // Strict pending frames already passed the initial check. Validate
+        // them again after unbind, where a late rejection can be resampled.
+        if (connection_frame && strict_native_age) return frame;
         if (!operation->accepts(*frame, error_)) {
             // This error came from the operation, not from the provider.
             operation_interrupted = error_.code == MAA_WS_CANCELLED || error_.code == MAA_WS_DEADLINE_EXCEEDED;
@@ -389,25 +402,44 @@ std::optional<CaptureFrame> ScreencapMgr::screencap() {
         return frame;
     };
     std::optional<CaptureFrame> frame;
-    try { frame = take(); }
-    catch (...) {
-        if (operation->check(error_)) fail(capture_error(MAA_WS_INTERNAL_ERROR, MAA_WS_STAGE_CAPTURE, "Provider capture threw an exception"));
-        unbind_operation(*selected_, *operation, true);
-        stop_selected(MAA_WS_STAGE_CAPTURE, true);
-        return {};
-    }
-    // Provider errors describe this frame, not the Manager's cancellation state.
-    if (!unbind_operation(*selected_, *operation, !frame) || operation_interrupted
-        || !operation->check(error_, frame ? frame->source.method : error_.method)) {
-        stop_selected(MAA_WS_STAGE_CAPTURE, true);
-        return {};
-    }
-    if (!frame) return {};
-    if (!ready_to_commit(*selected_, *frame, *operation, error_)) {
-        // Validation can block on the stream lock. Check the actual operation,
-        // not a provider error code, before deciding to release the session.
-        if (!operation->check(error_, frame->source.method)) stop_selected(MAA_WS_STAGE_CAPTURE, true);
-        return {};
+    for (;;) {
+        bool connection_frame = false;
+        try { frame = take(connection_frame); }
+        catch (...) {
+            if (operation->check(error_)) fail(capture_error(MAA_WS_INTERNAL_ERROR, MAA_WS_STAGE_CAPTURE, "Provider capture threw an exception"));
+            unbind_operation(*selected_, *operation, true);
+            stop_selected(MAA_WS_STAGE_CAPTURE, true);
+            return {};
+        }
+        const bool unbound = unbind_operation(*selected_, *operation, !frame);
+        const auto method = frame ? frame->source.method : error_.method;
+        // Strict age gives a late interruption priority. Legacy capture short-
+        // circuits on failed unbind or an interruption already observed by take().
+        const bool interrupted = strict_native_age
+            ? !operation->check(error_, method) || operation_interrupted || !unbound
+            : !unbound || operation_interrupted || !operation->check(error_, method);
+        if (interrupted) {
+            stop_selected(MAA_WS_STAGE_CAPTURE, true);
+            return {};
+        }
+        if (!frame) return {};
+        MaaWSError rejection {};
+        // Legacy PipeWire publishes its validation error immediately. A
+        // strict pending rejection stays local until we decide whether to retry.
+        if (ready_to_commit(*selected_, *frame, *operation, strict_native_age ? rejection : error_)) break;
+        if (!operation->check(error_, method)) {
+            stop_selected(MAA_WS_STAGE_CAPTURE, true);
+            return {};
+        }
+        if (!strict_native_age) return {};
+        if (!connection_frame || rejection.code != MAA_WS_STALE_FRAME) {
+            fail(rejection);
+            return {};
+        }
+        // take() consumed pending_frame_. Retry once under the same operation,
+        // excluding the rejected sample from timeout replay.
+        operation->rejected_pending_sample = CaptureOperation::SampleIdentity::of(*frame);
+        frame.reset();
     }
     frame->source.frame_id = ++next_frame_;
     frame->sample.delivered_at_ns = capture_clock_ns();

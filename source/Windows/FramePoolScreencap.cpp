@@ -22,6 +22,25 @@
 
 MWS_NS_BEGIN
 namespace {
+void pump_framepool_messages();
+// Bound each sleep independently of the operation deadline. Use a relative
+// timer: neither the library clock nor a QPC stamp is a Win32 absolute time.
+struct NativeWait {
+    HANDLE timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                                         TIMER_MODIFY_STATE | SYNCHRONIZE);
+    ~NativeWait() { if (timer) CloseHandle(timer); }
+    static uint64_t now() { return capture_clock_ns(); }
+    bool pause(uint64_t ticks) const {
+        LARGE_INTEGER due{};
+        due.QuadPart = -static_cast<LONGLONG>(ticks);
+        if (!timer || !SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE)) return false;
+        const auto result = MsgWaitForMultipleObjectsEx(1, &timer, 1, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+        if (result == WAIT_FAILED) return false;
+        if (result == WAIT_OBJECT_0 + 1) pump_framepool_messages();
+        return true;
+    }
+};
+
 MaaWSError framepool_error(const char* message, HRESULT code) {
     return capture_error(code == E_ACCESSDENIED ? MAA_WS_PERMISSION_DENIED : MAA_WS_CAPTURE_FAILED,
         MAA_WS_STAGE_CAPTURE, message, MAA_WS_METHOD_FRAMEPOOL, code, "HRESULT");
@@ -55,10 +74,23 @@ void pump_framepool_messages() {
     }
 }
 
-struct RefreshScope {
+uint64_t timer_ticks(uint64_t lead, uint64_t remaining) {
+    // Round the target up, but never round the available budget up. For a
+    // sub-tick remainder just recheck the clocks without arming a timer.
+    return std::min(lead / 100 + (lead % 100 != 0), remaining / 100);
+}
+
+// Never replace the caller's error with an idle refresh result.
+struct ForegroundReport {
+    MaaWSError* destination;
+    const MaaWSError& error;
+    ~ForegroundReport() { if (destination) *destination = error; }
+};
+
+struct IdleRefreshScope {
     bool& flag;
-    explicit RefreshScope(bool& value) : flag(value) { flag = true; }
-    ~RefreshScope() { flag = false; }
+    explicit IdleRefreshScope(bool& value) : flag(value) { flag = true; }
+    ~IdleRefreshScope() { flag = false; }
 };
 }
 
@@ -126,9 +158,15 @@ struct FramePoolScreencap::Worker {
                 // request; never block the worker on background refresh.
                 std::unique_lock capture_lock(owner->capture_mutex_, std::try_to_lock);
                 if (capture_lock && owner->cache_timeout_ && owner->cached_frame_ && owner->frame_ready_ && owner->frame_ready_->exchange(false)) {
-                    RefreshScope refresh(owner->refreshing_cache_);
-                    try { owner->TargetScreencapBase::screencap(); }
+                    IdleRefreshScope refresh(owner->idle_refresh_);
+                    // Isolate strict native refreshes from a racing bind. Legacy
+                    // operations retain their library-age and freshness checks.
+                    const bool isolate = owner->operation_ && owner->operation_->max_native_sample_age_ns;
+                    auto bound = isolate ? std::move(owner->operation_) : nullptr;
+                    // Run our publication transaction, not a host override on the worker.
+                    try { owner->FramePoolScreencap::screencap(); }
                     catch (...) { try { owner->uninit(); } catch (...) {} }
+                    if (isolate) owner->operation_ = std::move(bound);
                 }
             }
             owner->uninit();
@@ -161,13 +199,24 @@ FramePoolScreencap::FramePoolScreencap(CaptureTarget target, bool cache_timeout)
 FramePoolScreencap::~FramePoolScreencap() { worker_.reset(); }
 std::optional<CaptureFrame> FramePoolScreencap::screencap() {
     std::lock_guard lock(capture_mutex_);
-    auto frame = TargetScreencapBase::screencap();
+    // Strict idle refresh retains the native clock, not the foreground budget.
+    if (!idle_refresh_)
+        strict_native_now_ns_ = operation_ && operation_->max_native_sample_age_ns ? operation_->native_now_ns : nullptr;
+    auto frame = sample_frame(strict_native_now_ns_ != nullptr);
     // Recheck after the base transaction, which may have copied a cached frame.
     if (frame && report_closed_item()) {
-        worker_->invoke([this]() -> std::optional<Image> { uninit(); return {}; });
+        if (idle_refresh_) uninit(); // Already on the worker; never invoke it recursively.
+        else worker_->invoke([this]() -> std::optional<Image> { uninit(); return {}; });
         frame.reset();
     }
-    foreground_error_ = error_; return frame;
+    // Both idle and foreground reads commit under the same capture lock.
+    // Only commit the original (100 ns) watermark after publication succeeds.
+    if (frame && strict_native_now_ns_ && (frame->sample.flags & MAA_WS_SAMPLE_NEW)) {
+        native_sample_time_ = static_cast<int64_t>(frame->sample.native_sampled_at_ns / 100);
+        next_sample_ = frame->sample.sample_id;
+    }
+    ForegroundReport report{idle_refresh_ ? nullptr : &foreground_error_, error_};
+    return frame;
 }
 bool FramePoolScreencap::validate_source() {
     std::lock_guard lock(capture_mutex_);
@@ -176,7 +225,7 @@ bool FramePoolScreencap::validate_source() {
 }
 bool FramePoolScreencap::validate_pending_frame(const CaptureFrame& frame) {
     std::lock_guard lock(capture_mutex_);
-    struct Report {FramePoolScreencap& owner;~Report(){if(!owner.refreshing_cache_)owner.foreground_error_=owner.error_;}} report{*this};
+    ForegroundReport report{idle_refresh_ ? nullptr : &foreground_error_, error_};
     if (!TargetScreencapBase::validate_pending_frame(frame)) return false;
     if (report_closed_item()) return false;
     RECT bounds {};
@@ -197,12 +246,9 @@ std::optional<Image> FramePoolScreencap::capture_image() {
     // The base screencap transaction already holds this recursive mutex; direct
     // calls to the backend also need to exclude the background cache refresh.
     std::lock_guard lock(capture_mutex_);
-    struct Report {
-        FramePoolScreencap& owner;
-        ~Report() { if (!owner.refreshing_cache_) owner.foreground_error_ = owner.error_; }
-    } report{*this};
+    ForegroundReport report{idle_refresh_ ? nullptr : &foreground_error_, error_};
     try {
-        if (refreshing_cache_) return capture_on_worker();
+        if (idle_refresh_) return capture_on_worker(ReadMode::IdleRefresh);
         error_ = capture_error(MAA_WS_OK, 0, "");
         if (!worker_) {
             auto worker = std::make_unique<Worker>(this);
@@ -214,12 +260,11 @@ std::optional<Image> FramePoolScreencap::capture_image() {
             // drains the old queue. It belongs to this already validated
             // session and passes the same source/size publication checks.
             if (cache_timeout_ && cached_frame_ && frame_ready_ && frame_ready_->exchange(false)) {
-                RefreshScope refresh(refreshing_cache_);
-                auto queued = capture_on_worker();
+                auto queued = capture_on_worker(ReadMode::QueuedForeground);
                 if (queued || error_.code != MAA_WS_TIMEOUT) return queued;
             }
             error_ = capture_error(MAA_WS_OK, 0, "");
-            return capture_on_worker();
+            return capture_on_worker(ReadMode::Foreground);
         });
     } catch (const winrt::hresult_error& e) {
         invalidate_session();
@@ -234,7 +279,7 @@ bool FramePoolScreencap::report_closed_item() {
     return true;
 }
 
-std::optional<Image> FramePoolScreencap::capture_on_worker()
+std::optional<Image> FramePoolScreencap::capture_on_worker(ReadMode mode)
 {
     if (!hwnd_) {
         error_ = capture_error(MAA_WS_TARGET_NOT_FOUND, MAA_WS_STAGE_CAPTURE, "FramePool has no window handle", method_);
@@ -259,7 +304,7 @@ std::optional<Image> FramePoolScreencap::capture_on_worker()
     }
     if (!size_ok) return std::nullopt;
 
-    auto image = read_frame_on_worker();
+    auto image = read_frame_on_worker(mode);
     pump_framepool_messages();
     // Readback has released its native frame and unmapped the texture. Only
     // now may we tear down the session, including any replayable sample.
@@ -270,12 +315,82 @@ std::optional<Image> FramePoolScreencap::capture_on_worker()
     return image;
 }
 
-std::optional<Image> FramePoolScreencap::read_frame_on_worker()
+bool FramePoolScreencap::validate_native_time(uint64_t stamp, ReadMode mode)
+{
+    constexpr uint64_t budget = 5'000'000;
+    auto stale = [&](const char* message) {
+        error_ = capture_error(MAA_WS_STALE_FRAME, operation_ ? operation_->stage : MAA_WS_STAGE_CAPTURE,
+                               message, method_);
+        return false;
+    };
+    if (!stamp) return stale("Invalid FramePool native sample time");
+    auto current = strict_native_now_ns_();
+    if (!current) return stale("Native clock is unavailable");
+    // A valid duplicate is no update, not a new over-age candidate. Invalid
+    // evidence above must never be converted into a replayable timeout.
+    if (stamp <= current) {
+        if (native_sample_time_ > 0 && stamp / 100 <= static_cast<uint64_t>(native_sample_time_)) return true;
+        return mode == ReadMode::IdleRefresh || !operation_ || operation_->accepts_native_time(stamp, current, method_, error_);
+    }
+    // A foreground request may own a queued frame. Idle cache refresh must
+    // never wait, even if an operation happens to be bound to the backend.
+    if (mode == ReadMode::IdleRefresh || !operation_) return stale("Native sample time is in the future");
+
+    const auto lead = stamp - current;
+    if (lead > budget) {
+        if (diagnostics_) LogDebug << "event=native_wait outcome=distant lead_ns=" << lead << " elapsed_ns=0 stage=" << operation_->stage;
+        return stale("FramePool native lead exceeds wait budget");
+    }
+    const auto start = NativeWait::now();
+    NativeWait timer;
+    for (;;) {
+        if (!operation_->check(error_, method_) || report_closed_item()) return false;
+        // Timer creation and each previous wake can consume the entire lead.
+        // Re-read QPC before deciding whether this frame still needs a wait.
+        const auto next = strict_native_now_ns_();
+        if (!operation_->check(error_, method_) || report_closed_item()) return false;
+        if (!next) return stale("Native clock is unavailable");
+        if (next < current) return stale("FramePool native clock moved backwards");
+        current = next;
+        if (current >= stamp) {
+            // Check before mapping or advancing the duplicate watermark. The
+            // public checks still run after readback and at final delivery.
+            const bool accepted = operation_->accepts_native_time(stamp, current, method_, error_);
+            if (diagnostics_) LogDebug << "event=native_wait outcome=" << (accepted ? "ready" : "old")
+                                       << " lead_ns=" << lead << " elapsed_ns=" << (NativeWait::now() - start) << " stage=" << operation_->stage;
+            return accepted;
+        }
+        // Both limits must use the same steady-clock snapshot. A scheduling
+        // pause before this read counts against both, not just the operation.
+        const auto now = NativeWait::now();
+        if (now >= operation_->deadline_ns) {
+            operation_->check(error_, method_);
+            return false;
+        }
+        const auto elapsed = now - start;
+        if (elapsed >= budget) {
+            if (diagnostics_) LogDebug << "event=native_wait outcome=expired lead_ns=" << lead << " elapsed_ns=" << elapsed << " stage=" << operation_->stage;
+            return stale("FramePool native wait expired");
+        }
+        const auto remaining = std::min<uint64_t>({budget - elapsed, operation_->deadline_ns - now, 1'000'000});
+        const auto ticks = timer_ticks(stamp - current, remaining);
+        if (ticks && !timer.pause(ticks)) {
+            const auto failure = GetLastError();
+            if (operation_->check(error_, method_)) {
+                error_ = framepool_win32_error("FramePool native timer failed", failure);
+                error_.stage = operation_->stage;
+            }
+            return false;
+        }
+    }
+}
+
+std::optional<Image> FramePoolScreencap::read_frame_on_worker(ReadMode mode)
 {
     winrt::Windows::Graphics::Capture::Direct3D11CaptureFrame frame = nullptr;
 
     try {
-        if (refreshing_cache_) {
+        if (mode != ReadMode::Foreground) {
             frame = cap_frame_pool_.TryGetNextFrame();
         } else {
             // Allow 16 queued samples plus one emptiness probe. A frame from
@@ -327,6 +442,7 @@ std::optional<Image> FramePoolScreencap::read_frame_on_worker()
     }
 
     int64_t native_time;
+    uint64_t native_ns;
     // Keep the surface alive through the texture copy, as well as the frame.
     decltype(frame.Surface()) surface{nullptr};
     winrt::com_ptr<ID3D11Texture2D> texture = nullptr;
@@ -339,7 +455,23 @@ std::optional<Image> FramePoolScreencap::read_frame_on_worker()
             return std::nullopt;
         }
         step = "FramePool SystemRelativeTime failed";
-        native_time = frame.SystemRelativeTime().count();
+        try {
+            native_time = frame.SystemRelativeTime().count();
+        } catch (const winrt::hresult_error& e) {
+            // Only E_UNEXPECTED from the timestamp getter means missing time
+            // evidence here. Keep permission, device and other errors intact.
+            const HRESULT hr = e.code();
+            if (!strict_native_now_ns_ || hr != E_UNEXPECTED) throw;
+            error_ = capture_error(MAA_WS_STALE_FRAME, operation_ ? operation_->stage : MAA_WS_STAGE_CAPTURE,
+                                   step, method_, hr, "HRESULT");
+            invalidate_session();
+            return std::nullopt;
+        }
+        // Do not poison the duplicate watermark or the idle cache with a
+        // future timestamp. It could otherwise become replayable later.
+        // WinRT TimeSpan uses 100 ns units in the QPC clock domain.
+        native_ns = mws::detail::native_counter_to_ns(native_time, 10'000'000);
+        if (strict_native_now_ns_ && !validate_native_time(native_ns, mode)) return std::nullopt;
         if (native_time <= native_sample_time_) {
             error_ = capture_error(MAA_WS_TIMEOUT, MAA_WS_STAGE_CAPTURE, "FramePool had no newer native sample", method_);
             return std::nullopt;
@@ -430,9 +562,8 @@ std::optional<Image> FramePoolScreencap::read_frame_on_worker()
 
     Image result = bgra_to_bgr(image);
     captured_bounds_ = frame_rect;
-    native_sample_time_ = native_time;
-    // WinRT TimeSpan uses 100 ns units in the QPC clock domain.
-    native_sampled_at_ns_ = mws::detail::native_counter_to_ns(native_time, 10'000'000);
+    if (!strict_native_now_ns_) native_sample_time_ = native_time;
+    native_sampled_at_ns_ = native_ns;
     return result;
 }
 

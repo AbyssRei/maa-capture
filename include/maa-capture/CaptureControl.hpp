@@ -4,6 +4,7 @@
 #include <chrono>
 #include <memory>
 #include <limits>
+#include <optional>
 
 namespace mws {
 inline uint64_t capture_clock_ns() {
@@ -31,11 +32,35 @@ private:
     }
     std::atomic<uint64_t> state_ {0};
 };
+namespace detail {
+#if defined(_WIN32)
+inline constexpr uint64_t native_age_methods = MAA_WS_METHOD_DXGI_DESKTOP_DUP | MAA_WS_METHOD_DXGI_DESKTOP_DUP_WINDOW
+#if MWS_FRAMEPOOL_AVAILABLE
+    | MAA_WS_METHOD_FRAMEPOOL
+#endif
+    ;
+uint64_t qpc_now_ns() noexcept;
+#else
+inline constexpr uint64_t native_age_methods = 0;
+inline uint64_t qpc_now_ns() noexcept { return 0; }
+#endif
+}
 struct CaptureOperation {
     const uint64_t started_ns = capture_clock_ns();
     uint64_t deadline_ns = UINT64_MAX, epoch = 0, policy_flags = 0, max_sample_age_ns = 0;
     uint32_t stage = MAA_WS_STAGE_CAPTURE;
     std::shared_ptr<CaptureCancellation> cancellation;
+    uint64_t max_native_sample_age_ns = 0;
+    uint64_t (*native_now_ns)() = detail::qpc_now_ns;
+    // A strict retry must not replay the same sample that Manager just rejected.
+    struct SampleIdentity {
+        uint64_t method, session_id, sample_id;
+        static SampleIdentity of(const CaptureFrame& frame) {
+            return {frame.source.method, frame.sample.session_id, frame.sample.sample_id};
+        }
+        bool operator==(const SampleIdentity&) const = default;
+    };
+    std::optional<SampleIdentity> rejected_pending_sample;
     void limit(uint64_t duration) {
         if (duration) deadline_ns = std::min(deadline_ns, duration > UINT64_MAX - started_ns ? UINT64_MAX : started_ns + duration);
     }
@@ -53,8 +78,34 @@ struct CaptureOperation {
         if (now >= deadline_ns) return 0;
         return uint32_t(std::min<uint64_t>(maximum, (deadline_ns - now) / 1000000 + ((deadline_ns - now) % 1000000 != 0)));
     }
+    bool accepts_native_time(uint64_t native, uint64_t current, uint64_t method, MaaWSError& error) const {
+        if (!current || native > current) {
+            error = capture_error(MAA_WS_STALE_FRAME, stage,
+                                  current ? "Native sample time is in the future" : "Native clock is unavailable", method);
+            return false;
+        }
+        if (current - native > max_native_sample_age_ns) {
+            error = capture_error(MAA_WS_STALE_FRAME, stage, "Native sample is too old", method);
+            return false;
+        }
+        return true;
+    }
     bool accepts(const CaptureFrame& frame, MaaWSError& error) const {
         if (!check(error, frame.source.method)) return false;
+        if (max_native_sample_age_ns) {
+            const auto method = frame.source.method;
+            const auto native = frame.sample.native_sampled_at_ns;
+            if (!(method & detail::native_age_methods) || (method & (method - 1)) ||
+                frame.sample.native_clock != MAA_WS_NATIVE_CLOCK_WINDOWS_QPC || !native) {
+                error = capture_error(MAA_WS_STALE_FRAME, stage, "Native sample time is missing or incomparable", method);
+                return false;
+            }
+            // QPC and the library steady clock are independent domains. Never
+            // compare timestamps between them, even when their values coincide.
+            const auto current = native_now_ns();
+            if (!check(error, method)) return false;
+            if (!accepts_native_time(native, current, method, error)) return false;
+        }
         if (!(policy_flags & MAA_WS_POLICY_FRESH_ONLY) && !max_sample_age_ns) return true;
         const auto sampled = frame.sample.sampled_at_ns;
         if (!sampled) { error = capture_error(MAA_WS_UNSUPPORTED_OPTION, stage, "Native sample age is unknown", frame.source.method); return false; }
