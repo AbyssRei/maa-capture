@@ -21,7 +21,21 @@
 #include "maa-capture/Image.hpp"
 
 MWS_NS_BEGIN
+namespace detail {
+struct FramePoolImageEvidence {
+    std::optional<RECT> dwm;
+    std::optional<RECT> window;
+
+    static std::shared_ptr<const FramePoolImageEvidence> get(const Image& image) {
+        return image.buffer_evidence();
+    }
+    static void attach(Image& image, FramePoolImageEvidence evidence) {
+        image.set_buffer_evidence(std::make_shared<const FramePoolImageEvidence>(std::move(evidence)));
+    }
+};
+}
 namespace {
+using detail::FramePoolImageEvidence;
 void pump_framepool_messages();
 // Bound each sleep independently of the operation deadline. Use a relative
 // timer: neither the library clock nor a QPC stamp is a Win32 absolute time.
@@ -50,18 +64,56 @@ MaaWSError framepool_win32_error(const char* message, DWORD code) {
         code, code ? "Win32" : "");
 }
 
-bool query_framepool_bounds(HWND hwnd, RECT& bounds, MaaWSError& error) {
+enum class BoundsQuery { PreferDwm, RecordBoth, RequireWindowRect };
+
+std::optional<FramePoolImageEvidence> query_framepool_bounds(HWND hwnd, BoundsQuery query, MaaWSError& error) {
+    FramePoolImageEvidence result;
+    RECT bounds {};
     const auto dwm = DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &bounds, sizeof(bounds));
-    if (SUCCEEDED(dwm)) return true;
+    if (SUCCEEDED(dwm)) {
+        result.dwm = bounds;
+        if (query == BoundsQuery::PreferDwm) return result;
+    }
+
+    // GetWindowRect is DPI-virtualized. Publication can run on a caller whose
+    // DPI context the base validation has already restored, unlike readback.
+    const char* fallback_api = "SetThreadDpiAwarenessContext";
+    DWORD fallback;
     SetLastError(ERROR_SUCCESS);
-    if (GetWindowRect(hwnd, &bounds)) return true;
-    const auto fallback = GetLastError();
+    if (const auto previous = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)) {
+        struct RestoreDpi {
+            DPI_AWARENESS_CONTEXT previous;
+            ~RestoreDpi() { SetThreadDpiAwarenessContext(previous); }
+        } restore { previous };
+        SetLastError(ERROR_SUCCESS);
+        if (GetWindowRect(hwnd, &bounds)) {
+            if (result.dwm && query == BoundsQuery::RecordBoth) {
+                // Bracket the fallback read with the actual crop source. If
+                // DWM stops answering, keep only the original DWM baseline.
+                RECT confirm {};
+                if (FAILED(DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &confirm, sizeof(confirm)))) return result;
+                if (!EqualRect(&*result.dwm, &confirm)) {
+                    error = capture_error(MAA_WS_LAYOUT_CHANGED, MAA_WS_STAGE_CAPTURE,
+                                          "FramePool crop changed while recording bounds", MAA_WS_METHOD_FRAMEPOOL);
+                    return std::nullopt;
+                }
+            }
+            result.window = bounds;
+            return result;
+        }
+        fallback = GetLastError(); // Save it before restoring the thread context.
+        fallback_api = "GetWindowRect";
+    } else {
+        fallback = GetLastError();
+    }
+    // A secondary baseline is opportunistic; it is not needed for a DWM-to-DWM check.
+    if (result.dwm && query == BoundsQuery::RecordBoth) return result;
     // One native code fits the public error. Keep the other cause in the message.
     char message[128];
-    std::snprintf(message, sizeof(message), "FramePool bounds failed (DwmGetWindowAttribute: 0x%08lX; GetWindowRect: %lu)",
-        static_cast<unsigned long>(dwm), static_cast<unsigned long>(fallback));
-    error = fallback ? framepool_win32_error(message, fallback) : framepool_error(message, dwm);
-    return false;
+    std::snprintf(message, sizeof(message), "FramePool bounds failed (DwmGetWindowAttribute: 0x%08lX; %s: %lu)",
+        static_cast<unsigned long>(dwm), fallback_api, static_cast<unsigned long>(fallback));
+    error = fallback ? framepool_win32_error(message, fallback) : framepool_error(message, FAILED(dwm) ? dwm : E_FAIL);
+    return std::nullopt;
 }
 
 void pump_framepool_messages() {
@@ -92,6 +144,30 @@ struct IdleRefreshScope {
     explicit IdleRefreshScope(bool& value) : flag(value) { flag = true; }
     ~IdleRefreshScope() { flag = false; }
 };
+
+bool validate_crop_evidence(HWND hwnd, const Image& image, uint64_t method, MaaWSError& error) {
+    const auto sampled = FramePoolImageEvidence::get(image);
+    if (!sampled) {
+        error = capture_error(MAA_WS_CAPTURE_FAILED, MAA_WS_STAGE_CAPTURE, "FramePool sample has no crop evidence", method);
+        return false;
+    }
+    const auto bounds = query_framepool_bounds(hwnd, sampled->dwm ? BoundsQuery::PreferDwm : BoundsQuery::RequireWindowRect, error);
+    if (!bounds) return false;
+    // DWM excludes invisible borders; compare only measurements from the
+    // same API, preferring the actual crop baseline whenever available.
+    const bool use_dwm = sampled->dwm && bounds->dwm;
+    const auto& before = use_dwm ? sampled->dwm : sampled->window;
+    const auto& after = use_dwm ? bounds->dwm : bounds->window;
+    if (!before || !after) {
+        error = capture_error(MAA_WS_CAPTURE_FAILED, MAA_WS_STAGE_CAPTURE, "FramePool crop bounds have no common source", method);
+        return false;
+    }
+    if (!EqualRect(&*before, &*after)) {
+        error = capture_error(MAA_WS_LAYOUT_CHANGED, MAA_WS_STAGE_CAPTURE, "FramePool crop changed before publication", method);
+        return false;
+    }
+    return true;
+}
 }
 
 struct FramePoolScreencap::Worker {
@@ -159,7 +235,7 @@ struct FramePoolScreencap::Worker {
                 std::unique_lock capture_lock(owner->capture_mutex_, std::try_to_lock);
                 if (capture_lock && owner->cache_timeout_ && owner->cached_frame_ && owner->frame_ready_ && owner->frame_ready_->exchange(false)) {
                     IdleRefreshScope refresh(owner->idle_refresh_);
-                    // Isolate strict native refreshes from a racing bind. Legacy
+                    // Isolate strict native refreshes from a racing bind. Non-strict
                     // operations retain their library-age and freshness checks.
                     const bool isolate = owner->operation_ && owner->operation_->max_native_sample_age_ns;
                     auto bound = isolate ? std::move(owner->operation_) : nullptr;
@@ -202,16 +278,53 @@ std::optional<CaptureFrame> FramePoolScreencap::screencap() {
     // Strict idle refresh retains the native clock, not the foreground budget.
     if (!idle_refresh_)
         strict_native_now_ns_ = operation_ && operation_->max_native_sample_age_ns ? operation_->native_now_ns : nullptr;
+    // Only the sample transaction can publish or cache this image. Raw
+    // capture_image() callers do not need a second rectangle or evidence.
+    capturing_sample_ = true;
+    OnScopeLeave([&] { capturing_sample_ = false; });
     auto frame = sample_frame(strict_native_now_ns_ != nullptr);
-    // Recheck after the base transaction, which may have copied a cached frame.
-    if (frame && report_closed_item()) {
-        if (idle_refresh_) uninit(); // Already on the worker; never invoke it recursively.
-        else worker_->invoke([this]() -> std::optional<Image> { uninit(); return {}; });
+    const bool new_sample = frame && (frame->sample.flags & MAA_WS_SAMPLE_NEW);
+    // The base checks new samples' client geometry after cloning, but that
+    // qualified check cannot detect a change to just the outer crop bounds.
+    // For replay, the base already calls the derived validation after cloning.
+    bool valid = true;
+    if (new_sample && !report_closed_item()) {
+        valid = validate_crop_evidence(hwnd_, frame->image, method_, error_);
+        if (valid && operation_) valid = operation_->accepts(*frame, error_);
+    }
+    // Closed may have caused the base to discard the frame (e.g. during
+    // replay validation). Tear down even if there is no frame left to reject.
+    if (cap_item_ && report_closed_item()) {
+        // When the base already discarded the frame, the next read normally
+        // observes Closed before reopening. Preserve that notice, not the item.
+        auto pending_close = !frame && !idle_refresh_ ? source_closed_ : nullptr;
+        // An active item is created only by the worker. Idle refresh is
+        // already there; a foreground caller must marshal teardown.
+        if (idle_refresh_) {
+            uninit();
+        } else if (worker_) {
+            try {
+                worker_->invoke([this]() -> std::optional<Image> { uninit(); return {}; });
+                source_closed_ = std::move(pending_close);
+            } catch (const winrt::hresult_error&) {
+                // Leave teardown to the worker's shutdown path if its
+                // task could not be signalled; retain the publication error.
+                worker_.reset();
+            }
+        }
+        frame.reset();
+    }
+    // Crop validation and Closed cleanup may block. Give interruption priority.
+    if (operation_ && !operation_->check(error_, method_)) {
+        invalidate_cache("interrupted");
+        frame.reset();
+    } else if (!valid) {
+        invalidate_cache(error_.code == MAA_WS_STALE_FRAME ? "freshness" : "crop");
         frame.reset();
     }
     // Both idle and foreground reads commit under the same capture lock.
     // Only commit the original (100 ns) watermark after publication succeeds.
-    if (frame && strict_native_now_ns_ && (frame->sample.flags & MAA_WS_SAMPLE_NEW)) {
+    if (frame && strict_native_now_ns_ && new_sample) {
         native_sample_time_ = static_cast<int64_t>(frame->sample.native_sampled_at_ns / 100);
         next_sample_ = frame->sample.sample_id;
     }
@@ -228,18 +341,15 @@ bool FramePoolScreencap::validate_pending_frame(const CaptureFrame& frame) {
     ForegroundReport report{idle_refresh_ ? nullptr : &foreground_error_, error_};
     if (!TargetScreencapBase::validate_pending_frame(frame)) return false;
     if (report_closed_item()) return false;
-    RECT bounds {};
-    const bool have_bounds = query_framepool_bounds(hwnd_, bounds, error_);
-    if (report_closed_item() || !have_bounds) return false;
-    if (!EqualRect(&bounds, &captured_bounds_)) {
-        error_ = capture_error(MAA_WS_LAYOUT_CHANGED, MAA_WS_STAGE_CAPTURE, "FramePool crop changed before publication", method_); return false;
-    }
-    return true;
+    const bool valid = validate_crop_evidence(hwnd_, frame.image, method_, error_);
+    return !report_closed_item() && valid;
 }
 void FramePoolScreencap::inactive() {
     std::lock_guard lock(capture_mutex_);
     if (worker_) worker_->invoke([this]() -> std::optional<Image> { uninit(); return {}; });
     worker_.reset();
+    source_closed_requires_reconnect_ = false;
+    source_closed_.reset();
     invalidate_session();
 }
 std::optional<Image> FramePoolScreencap::capture_image() {
@@ -274,8 +384,11 @@ std::optional<Image> FramePoolScreencap::capture_image() {
 }
 
 bool FramePoolScreencap::report_closed_item() {
-    if (!source_closed_ || !source_closed_->load()) return false;
+    if (source_closed_ && source_closed_->load()) source_closed_requires_reconnect_ = true;
+    if (!source_closed_requires_reconnect_) return false;
     error_ = capture_error(MAA_WS_TARGET_CHANGED, MAA_WS_STAGE_CAPTURE, "FramePool capture item closed before publication", method_);
+    // A background refresh must never replace the caller's foreground error.
+    if (!idle_refresh_) foreground_error_ = error_;
     return true;
 }
 
@@ -286,6 +399,8 @@ std::optional<Image> FramePoolScreencap::capture_on_worker(ReadMode mode)
         return std::nullopt;
     }
     if (!cap_frame_pool_) {
+        // A Closed item requires inactive() before the same HWND may reconnect.
+        if (report_closed_item()) return std::nullopt;
         if (!init()) {
             LogError << "init failed";
             uninit();
@@ -545,8 +660,9 @@ std::optional<Image> FramePoolScreencap::read_frame_on_worker(ReadMode mode)
         return std::nullopt;
     }
 
-    RECT frame_rect {};
-    if (!query_framepool_bounds(hwnd_, frame_rect, error_)) return std::nullopt;
+    auto bounds = query_framepool_bounds(hwnd_, capturing_sample_ ? BoundsQuery::RecordBoth : BoundsQuery::PreferDwm, error_);
+    if (!bounds) return std::nullopt;
+    const auto& frame_rect = bounds->dwm ? *bounds->dwm : *bounds->window;
     if (frame_rect.right <= frame_rect.left || frame_rect.bottom <= frame_rect.top) {
         error_ = capture_error(MAA_WS_UNSUPPORTED_GEOMETRY, MAA_WS_STAGE_CAPTURE, "FramePool has empty or invalid frame bounds", method_);
         return std::nullopt;
@@ -561,7 +677,7 @@ std::optional<Image> FramePoolScreencap::read_frame_on_worker(ReadMode mode)
     Image image = raw.roi(int(x), int(y), int(width), int(height));
 
     Image result = bgra_to_bgr(image);
-    captured_bounds_ = frame_rect;
+    if (capturing_sample_ && !result.empty()) FramePoolImageEvidence::attach(result, std::move(*bounds));
     if (!strict_native_now_ns_) native_sample_time_ = native_time;
     native_sampled_at_ns_ = native_ns;
     return result;
@@ -660,7 +776,8 @@ void FramePoolScreencap::uninit()
 {
     invalidate_session();
     native_sample_time_ = 0;
-    if (cap_item_ && source_closed_) { cap_item_.Closed(closed_token_); source_closed_.reset(); }
+    if (cap_item_ && source_closed_) cap_item_.Closed(closed_token_);
+    source_closed_.reset();
     if (cap_session_) {
         try {
             cap_session_.Close();

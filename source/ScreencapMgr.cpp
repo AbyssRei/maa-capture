@@ -80,9 +80,27 @@ ScreencapMgr::~ScreencapMgr() { try { inactive(); } catch (...) {} }
 static bool ready_to_commit(ScreencapBase& unit, const CaptureFrame& frame,
                             const CaptureOperation& operation, MaaWSError& error)
 {
-    // Unbinding can itself consume the last of the native age budget, even
-    // when the image was acceptable before unbinding. Preserve legacy timing
-    // for non-stream callers that did not opt into the native policy.
+#if defined(_WIN32)
+    // Window leases and output layouts can both change during unbind.
+    // Keep cancellation/deadline priority even if revalidation blocks.
+    if (frame.source.target_type == MAA_WS_TARGET_WINDOW || frame.source.target_type == MAA_WS_TARGET_MONITOR) {
+        bool valid = false;
+        try {
+            valid = unit.validate_pending_frame(frame);
+            if (!valid) error = unit.last_error();
+        } catch (...) {
+            error = capture_error(MAA_WS_INTERNAL_ERROR, operation.stage, "Source revalidation threw", frame.source.method);
+        }
+        if (!operation.check(error,frame.source.method)) return false;
+        if (!valid) {
+            if (!error.code) error = capture_error(MAA_WS_TARGET_CHANGED,operation.stage,"Source changed before publication",frame.source.method);
+            error.stage = operation.stage;
+            return false;
+        }
+        // Even without a QPC limit, the source check can exhaust the library budget.
+        if (operation.max_sample_age_ns) return operation.accepts(frame, error);
+    }
+#endif
     const bool stream = frame.source.method == MAA_WS_METHOD_PIPEWIRE;
     if (!stream && !operation.max_native_sample_age_ns) return true;
     if (stream && !unit.validate_pending_frame(frame)) {
@@ -317,7 +335,7 @@ bool ScreencapMgr::connect() {
         if (trial_duration) *trial_duration = std::chrono::steady_clock::now() - start;
         if (!attempt.unbind(!frame)) frame.reset();
         // Strict age checks give an interruption during unbind priority even
-        // after rejection. Legacy callers retain the rejected candidate's error.
+        // after rejection. Non-strict callers retain the rejected candidate's error.
         if ((frame || operation->max_native_sample_age_ns) &&
             (!operation->check(error_, frame ? frame->source.method : error_.method) ||
              (frame && !ready_to_commit(*unit, *frame, *operation, error_)))) frame.reset();
@@ -413,7 +431,7 @@ std::optional<CaptureFrame> ScreencapMgr::screencap() {
         }
         const bool unbound = unbind_operation(*selected_, *operation, !frame);
         const auto method = frame ? frame->source.method : error_.method;
-        // Strict age gives a late interruption priority. Legacy capture short-
+        // Strict age gives a late interruption priority. Non-strict capture short-
         // circuits on failed unbind or an interruption already observed by take().
         const bool interrupted = strict_native_age
             ? !operation->check(error_, method) || operation_interrupted || !unbound
@@ -424,7 +442,7 @@ std::optional<CaptureFrame> ScreencapMgr::screencap() {
         }
         if (!frame) return {};
         MaaWSError rejection {};
-        // Legacy PipeWire publishes its validation error immediately. A
+        // Non-strict PipeWire publishes its validation error immediately. A
         // strict pending rejection stays local until we decide whether to retry.
         if (ready_to_commit(*selected_, *frame, *operation, strict_native_age ? rejection : error_)) break;
         if (!operation->check(error_, method)) {

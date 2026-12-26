@@ -6,6 +6,9 @@
 #include "maa-capture/Windows/SafeWindows.hpp"
 #include "maa-capture/Windows/PseudoMinimizeHelper.h"
 #endif
+#ifdef MWS_TEST_REPLAY_BOUNDARY
+namespace mws { void test_after_replay_clone(CaptureOperation&); void test_after_new_clone(CaptureOperation&); }
+#endif
 namespace mws::detail {
 // The standalone sample-clock regression links its own deterministic resolver.
 #if !defined(__APPLE__) && !defined(MWS_TEST_SOURCE_RESOLVER)
@@ -99,9 +102,11 @@ bool TargetScreencapBase::validate_pending_frame(const CaptureFrame& frame) {
     auto old = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     struct Restore { DPI_AWARENESS_CONTEXT old; ~Restore() { if (old) SetThreadDpiAwarenessContext(old); } } restore { old };
     if (!old) { error_ = capture_error(MAA_WS_UNSUPPORTED_GEOMETRY, MAA_WS_STAGE_CAPTURE, "Cannot validate physical geometry", method_, GetLastError(), "Win32"); return false; }
+#ifndef MWS_TEST_NO_HWND
     if (target_.type == MAA_WS_TARGET_WINDOW && IsIconic(reinterpret_cast<HWND>(static_cast<uintptr_t>(target_.window_id)))) {
-        error_ = capture_error(MAA_WS_TARGET_CHANGED, MAA_WS_STAGE_CAPTURE, "Window minimized before first-frame delivery", method_); return false;
+        error_ = capture_error(MAA_WS_TARGET_CHANGED, MAA_WS_STAGE_CAPTURE, "Window minimized before frame publication", method_); return false;
     }
+#endif
 #endif
     MaaWSFrameInfo current {};
     if (!detail::resolve_source(target_, current, process_identity_, error_)) { error_.method = method_; return false; }
@@ -163,6 +168,18 @@ std::optional<CaptureFrame> TargetScreencapBase::sample_frame(bool defer_id) {
     };
     const auto verify_publication = [&](const CaptureFrame& candidate) {
         // Cloning the replay or the cache copy can exhaust a strict age budget.
+#if defined(_WIN32)
+        // Both cache insertion and replay deep-copy pixels after the last source check.
+        if (target_.type == MAA_WS_TARGET_WINDOW || cache_timeout_) {
+            // New frames still belong to the backend's publication transaction:
+            // FramePool must handle Closed and tear down its worker resources there.
+            const bool valid = (candidate.sample.flags & MAA_WS_SAMPLE_REUSED) ? validate_pending_frame(candidate)
+                : cache_timeout_ ? TargetScreencapBase::validate_pending_frame(candidate) : validate_window_lifetime();
+            if (operation_ && !operation_->check(error_, method_)) return false;
+            if (!valid) return false;
+            if (operation_ && operation_->max_sample_age_ns) return operation_->accepts(candidate, error_);
+        }
+#endif
         if (!stream) return !operation_ || !operation_->max_native_sample_age_ns || operation_->accepts(candidate, error_);
         const bool valid = validate_pending_frame(candidate);
         // Revalidation may block on the media loop. Termination takes priority,
@@ -201,6 +218,9 @@ std::optional<CaptureFrame> TargetScreencapBase::sample_frame(bool defer_id) {
                 && detail::same_source(before, after, error_) && (stream || detail::same_source(cached_frame_->source, after, error_))
                 && validate_pending_frame(*cached_frame_) && (!operation_ || operation_->accepts(replay,error_))) {
                 replay.image = replay.image.clone();
+#ifdef MWS_TEST_REPLAY_BOUNDARY
+                if (operation_) mws::test_after_replay_clone(*operation_);
+#endif
                 if (!verify_publication(replay)) { invalidate_publication(); return {}; }
                 if (diagnostics_) {
                     const auto count = ++replay_count_;
@@ -238,6 +258,9 @@ std::optional<CaptureFrame> TargetScreencapBase::sample_frame(bool defer_id) {
     if (cache_timeout_) {
         copy = frame;
         copy->image = frame.image.clone();
+#ifdef MWS_TEST_REPLAY_BOUNDARY
+        if (operation_) mws::test_after_new_clone(*operation_);
+#endif
     }
     if (!verify_publication(frame)) { invalidate_publication(); return {}; }
     if (copy) cached_frame_ = std::move(copy);

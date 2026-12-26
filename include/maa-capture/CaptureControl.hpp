@@ -7,9 +7,13 @@
 #include <optional>
 
 namespace mws {
+#ifdef MWS_TEST_LIBRARY_CLOCK
+uint64_t capture_clock_ns();
+#else
 inline uint64_t capture_clock_ns() {
     return uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
 }
+#endif
 // Independently owned signal. Only cancellation requests are concurrent-safe;
 // the Manager and its providers still have one serial host caller.
 class CaptureCancellation {

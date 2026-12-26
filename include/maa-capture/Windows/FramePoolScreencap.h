@@ -33,6 +33,9 @@
 
 MWS_NS_BEGIN
 
+#if defined(MWS_TEST_FRAMEPOOL_RECONNECT)
+struct FramePoolReconnectTestAccess;
+#endif
 class FramePoolScreencap : public TargetScreencapBase
 {
 public:
@@ -48,6 +51,9 @@ public: // from ScreencapBase
     void inactive() override;
     bool validate_pending_frame(const CaptureFrame&) override;
 
+#if defined(MWS_TEST_FRAMEPOOL_RECONNECT)
+    friend struct FramePoolReconnectTestAccess;
+#endif
 private:
     struct Worker;
     std::unique_ptr<Worker> worker_;
@@ -85,7 +91,12 @@ private:
     bool idle_refresh_ = false;
     uint64_t (*strict_native_now_ns_)() = nullptr;
     int64_t native_sample_time_ = 0;
-    RECT captured_bounds_ {};
+    // Retain the slot previously occupied by the backend-wide RECT.
+    union {
+        bool capturing_sample_ = false;
+        RECT reserved_bounds_storage_;
+    };
+    bool source_closed_requires_reconnect_ = false;
     MaaWSError foreground_error_ = capture_error(MAA_WS_OK,0,"");
 };
 

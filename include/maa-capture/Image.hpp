@@ -30,6 +30,10 @@
 
 MWS_NS_BEGIN
 
+#if defined(_WIN32)
+namespace detail { struct FramePoolImageEvidence; }
+#endif
+
 // ---------------------------------------------------------------------------
 // 像素类型（对应 cv::Vec4b / cv::Vec3b —— BGRA / BGR 各通道字节）
 // ---------------------------------------------------------------------------
@@ -210,7 +214,7 @@ public:
         data = buffer_->base;
     }
 
-    // The caller keeps borrowed storage alive through every view. The legacy
+    // The caller keeps borrowed storage alive through every view. This
     // overload assumes only the span needed by the declared image is readable.
     static Image wrap(int rows_, int cols_, int channels, void* external, std::size_t external_step)
     {
@@ -292,6 +296,9 @@ public:
         }
         Image dst(rows, cols, channels_);
         copy_pixels(*this, dst);
+#if defined(_WIN32)
+        if (const auto evidence = buffer_evidence()) dst.set_buffer_evidence(evidence);
+#endif
         return dst;
     }
 
@@ -398,6 +405,26 @@ private:
         std::uint8_t* base = nullptr;          // 数据起始（自有时为 owned.get()）
         std::size_t size = 0;
     };
+
+#if defined(_WIN32)
+    friend struct detail::FramePoolImageEvidence;
+    // Attach private evidence to the control block, not the Image or Buffer
+    // layout. Older buffers simply have no matching deleter.
+    struct BufferEvidence {
+        std::shared_ptr<Buffer> storage;
+        std::shared_ptr<const detail::FramePoolImageEvidence> evidence;
+        void operator()(Buffer*) noexcept { evidence.reset(); storage.reset(); }
+    };
+
+    std::shared_ptr<const detail::FramePoolImageEvidence> buffer_evidence() const {
+        const auto* holder = std::get_deleter<BufferEvidence>(buffer_);
+        return holder ? holder->evidence : nullptr;
+    }
+
+    void set_buffer_evidence(std::shared_ptr<const detail::FramePoolImageEvidence> evidence) {
+        buffer_ = std::shared_ptr<Buffer>(buffer_.get(), BufferEvidence{buffer_, std::move(evidence)});
+    }
+#endif
 
     static void copy_pixels(const Image& src, Image& dst)
     {

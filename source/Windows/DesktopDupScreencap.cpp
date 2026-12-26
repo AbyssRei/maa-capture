@@ -311,9 +311,8 @@ std::optional<Image> DesktopDupScreencap::screencap_impl()
         const auto poll = std::min<uint32_t>(uint32_t(std::min<int64_t>(remaining,20)), operation_ ? operation_->poll_ms() : 20);
         ret = dxgi_dup_->AcquireNextFrame(poll,&frame_info,&desktop_resource);
     } while (ret == DXGI_ERROR_WAIT_TIMEOUT);
-    if (operation_ && !operation_->check(error_,method_)) {
-        if (SUCCEEDED(ret)) { dxgi_dup_->ReleaseFrame(); if (desktop_resource) desktop_resource->Release(); }
-        else if (duplication_session_lost(ret)) uninit();
+    if (FAILED(ret) && operation_ && !operation_->check(error_,method_)) {
+        if (duplication_session_lost(ret)) uninit();
         return {};
     }
     if (ret == DXGI_ERROR_ACCESS_LOST) {
@@ -340,52 +339,63 @@ std::optional<Image> DesktopDupScreencap::screencap_impl()
     // depend on the old duplication and device.
     bool reset_session = false;
     OnScopeLeave([&]() { if (reset_session) uninit(); });
-    OnScopeLeave([&]() {
-        dxgi_dup_->ReleaseFrame();
-
-        if (desktop_resource) {
-            desktop_resource->Release();
-            desktop_resource = nullptr;
+    // Keep a fallback for early exits, but make release success observable
+    // before returning a copied image. Never retry ReleaseFrame on failure.
+    const auto release_frame = [&](bool primary_failure) {
+        const auto hr = dxgi_dup_->ReleaseFrame();
+        if (desktop_resource) desktop_resource->Release();
+        if (FAILED(hr)) {
+            // An unsuccessful return leaves frame ownership uncertain. Do not
+            // reuse this duplication, even if readback already failed.
+            reset_session = true;
+            if (!primary_failure) {
+                error_ = capture_error(MAA_WS_CAPTURE_FAILED, MAA_WS_STAGE_CAPTURE, "IDXGIOutputDuplication::ReleaseFrame failed", method_, hr, "HRESULT");
+            }
+            LogError << "ReleaseFrame failed" << VAR(hr);
         }
-    });
+        return hr;
+    };
+    bool frame_held = true;
+    OnScopeLeave([&]() { if (frame_held) release_frame(true); });
 
-    if (!desktop_resource) {
-        error_ = capture_error(MAA_WS_CAPTURE_FAILED, MAA_WS_STAGE_CAPTURE, "AcquireNextFrame returned no desktop resource", method_);
-        return std::nullopt;
-    }
-    ID3D11Texture2D* raw_texture = nullptr;
-    ret = desktop_resource->QueryInterface(__uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&raw_texture));
-    if (FAILED(ret) || !raw_texture) {
-        error_ = capture_error(MAA_WS_CAPTURE_FAILED, MAA_WS_STAGE_CAPTURE, "QueryInterface ID3D11Texture2D failed", method_, ret, "HRESULT");
-        LogError << "QueryInterface ID3D11Texture2D failed" << VAR(ret);
-        return std::nullopt;
-    }
-    OnScopeLeave([&]() {
-        if (raw_texture) {
-            raw_texture->Release();
-            raw_texture = nullptr;
+    if (operation_ && !operation_->check(error_,method_)) return {};
+    const auto readback = [&]() -> std::optional<Image> {
+        if (!desktop_resource) {
+            error_ = capture_error(MAA_WS_CAPTURE_FAILED, MAA_WS_STAGE_CAPTURE, "AcquireNextFrame returned no desktop resource", method_);
+            return std::nullopt;
         }
-    });
+        ID3D11Texture2D* raw_texture = nullptr;
+        auto hr = desktop_resource->QueryInterface(__uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&raw_texture));
+        if (FAILED(hr) || !raw_texture) {
+            error_ = capture_error(MAA_WS_CAPTURE_FAILED, MAA_WS_STAGE_CAPTURE, "QueryInterface ID3D11Texture2D failed", method_, hr, "HRESULT");
+            LogError << "QueryInterface ID3D11Texture2D failed" << VAR(hr);
+            return std::nullopt;
+        }
+        OnScopeLeave([&]() { raw_texture->Release(); });
 
-    if (!readable_texture_ && !init_texture(raw_texture)) {
-        LogError << "failed to init_texture";
-        return std::nullopt;
-    }
+        if (!readable_texture_ && !init_texture(raw_texture)) {
+            LogError << "failed to init_texture";
+            return std::nullopt;
+        }
 
-    d3d_context_->CopyResource(readable_texture_, raw_texture);
+        d3d_context_->CopyResource(readable_texture_, raw_texture);
 
-    D3D11_MAPPED_SUBRESOURCE mapped { 0 };
-    ret = d3d_context_->Map(readable_texture_, 0, D3D11_MAP_READ, 0, &mapped);
-    if (FAILED(ret)) {
-        LogError << "Map failed" << VAR(ret);
-        error_ = capture_error(MAA_WS_CAPTURE_FAILED,MAA_WS_STAGE_CAPTURE,"DXGI texture map failed",method_,ret,"HRESULT");
-        reset_session = duplication_session_lost(ret);
-        return std::nullopt;
-    }
-    OnScopeLeave([&]() { d3d_context_->Unmap(readable_texture_, 0); });
+        D3D11_MAPPED_SUBRESOURCE mapped { 0 };
+        hr = d3d_context_->Map(readable_texture_, 0, D3D11_MAP_READ, 0, &mapped);
+        if (FAILED(hr)) {
+            LogError << "Map failed" << VAR(hr);
+            error_ = capture_error(MAA_WS_CAPTURE_FAILED,MAA_WS_STAGE_CAPTURE,"DXGI texture map failed",method_,hr,"HRESULT");
+            reset_session = duplication_session_lost(hr);
+            return std::nullopt;
+        }
+        OnScopeLeave([&]() { d3d_context_->Unmap(readable_texture_, 0); });
+        return Image::wrap(texture_desc_.Height, texture_desc_.Width, 4, mapped.pData, mapped.RowPitch).clone();
+    };
 
-    Image mat = Image::wrap(texture_desc_.Height, texture_desc_.Width, 4, mapped.pData, mapped.RowPitch);
-    auto image = mat.clone();
+    auto image = readback();
+    frame_held = false;
+    if (FAILED(release_frame(!image)) || !image) return {};
+
     // The report belongs to this output sample, including when cropped later.
     protected_content_status_ = frame_info.ProtectedContentMaskedOut
         ? MAA_WS_PROTECTED_CONTENT_MASKED : MAA_WS_PROTECTED_CONTENT_NOT_REPORTED_MASKED;
