@@ -85,7 +85,30 @@ private:
     /* ---- PipeWire ---- */
     bool pw_init();
     bool pw_create_stream();
-    bool pw_connect_stream(uint32_t node_id);
+    bool pw_connect_stream();
+    bool resolve_target();
+    void reject_route(uint32_t code);
+    bool route_verified() const;
+    void invalidate_route();
+    void resume_route();
+    bool discard_queued_buffers();
+    void fail_queue(int err);
+    bool source_error(uint32_t stage);
+
+    // Survives native teardown. The requested node ID is immutable too.
+    struct Identity {
+        uint32_t cookie;
+        uint64_t serial;
+        bool operator==(const Identity&) const = default;
+    };
+    std::optional<Identity> pinned_;
+    bool lost_ = false;
+    struct Route;
+    std::unique_ptr<Route> route_;
+    uint32_t route_error_ = 0;
+    uint64_t route_epoch_ = 0, published_route_ = 0;
+    bool loop_started_ = false;
+    bool resolve_on_connect_ = false;
 
     /* ---- PipeWire callbacks (static) ---- */
     static void pw_on_core_error(void* data, uint32_t id, int seq, int res, const char* message);
@@ -134,6 +157,7 @@ private:
         enum class State { Daemon, Ready, Consumed, Released } state_ = State::Daemon;
         int fd_ = -1;
     } authorization_;
+    int rollback_disconnect_error_ = 0; // Survives native teardown until candidate rollback.
     int rollback_close_error_ = 0; // Report separately from the primary init failure.
     uint32_t pipewire_node_id_ = 0;
 

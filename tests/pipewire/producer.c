@@ -134,7 +134,15 @@ static void tick(void *data, uint64_t expirations)
         CHECK(node != PW_ID_ANY);
         printf("target=%u\n", node);
     }
-    if (!node || state != PW_STREAM_STATE_STREAMING) return;
+    static unsigned phase;
+    char command[40];
+    snprintf(command, sizeof(command), "phase%u", phase + 1);
+    if (node && access(command, F_OK) == 0) {
+        ++phase;
+        CHECK(pw_stream_set_active(stream, phase % 2 == 0) >= 0);
+        return;
+    }
+    if (phase % 2 || !node || state != PW_STREAM_STATE_STREAMING) return;
     enum Stage next = stage;
     if (stage == INITIAL_BGRA) {
         if (access("resize", F_OK) == 0) next = RESIZED_BGRA;
@@ -151,13 +159,67 @@ static void tick(void *data, uint64_t expirations)
         CHECK(pw_stream_update_params(stream, &param, 1) >= 0);
         return;
     }
-    if ((!sent || access("feed", F_OK) == 0) &&
+    if (access("hold-first", F_OK) == 0 && access("feed", F_OK) != 0) return;
+    snprintf(command, sizeof(command), "send%d", sent + 1);
+    if ((!sent || access("feed", F_OK) == 0 || access(command, F_OK) == 0) &&
         monotonic_ms() - last_trigger >= 60) {
         CHECK(pw_stream_is_driving(stream));
         printf("trigger after frame=%d\n", sent);
         CHECK(pw_stream_trigger_process(stream) >= 0);
         last_trigger = monotonic_ms();
     }
+}
+
+// Independent registry observer: a final pw-dump cannot see a short-lived Link.
+static struct pw_core *observer;
+static int sync_seq;
+static void observe(void *data, uint32_t id, uint32_t permissions, const char *type,
+                    uint32_t version, const struct spa_dict *props)
+{
+    (void)data; (void)permissions; (void)version;
+    if (!strcmp(type, PW_TYPE_INTERFACE_Link)) {
+        const char *out = props ? spa_dict_lookup(props, PW_KEY_LINK_OUTPUT_NODE) : NULL;
+        const char *in = props ? spa_dict_lookup(props, PW_KEY_LINK_INPUT_NODE) : NULL;
+        printf("link=%u output=%s input=%s\n", id, out ? out : "unknown", in ? in : "unknown");
+    } else if (!strcmp(type, PW_TYPE_INTERFACE_Node)) {
+        const char *cls = props ? spa_dict_lookup(props, PW_KEY_MEDIA_CLASS) : NULL;
+        if (cls && !strcmp(cls, "Stream/Input/Video")) printf("receiver=%u\n", id);
+    }
+}
+static void synced(void *data, uint32_t id, int seq)
+{
+    (void)data;
+    if (id == PW_ID_CORE && seq == sync_seq) puts("synced");
+}
+static void barrier(void *data, uint64_t expirations)
+{
+    (void)data; (void)expirations;
+    static int sent_sync;
+    if (!sent_sync && !access("sync", F_OK)) {
+        sent_sync = 1;
+        sync_seq = pw_core_sync(observer, PW_ID_CORE, sync_seq);
+        CHECK(sync_seq >= 0);
+    }
+}
+static void watch_graph(struct pw_loop *loop)
+{
+    struct pw_context *context = pw_context_new(loop, NULL, 0);
+    CHECK(context);
+    observer = pw_context_connect(context, NULL, 0);
+    CHECK(observer);
+    struct pw_registry *registry = pw_core_get_registry(observer, PW_VERSION_REGISTRY, 0);
+    CHECK(registry);
+    struct spa_hook registry_hook = {0}, core_hook = {0};
+    const struct pw_registry_events globals = { .version = PW_VERSION_REGISTRY_EVENTS, .global = observe };
+    const struct pw_core_events events = { .version = PW_VERSION_CORE_EVENTS, .done = synced };
+    CHECK(pw_registry_add_listener(registry, &registry_hook, &globals, NULL) >= 0);
+    CHECK(pw_core_add_listener(observer, &core_hook, &events, NULL) >= 0);
+    sync_seq = pw_core_sync(observer, PW_ID_CORE, 0);
+    CHECK(sync_seq >= 0);
+    struct spa_source *timer = pw_loop_add_timer(loop, barrier, NULL);
+    struct timespec interval = { 0, 10000000 };
+    CHECK(timer && pw_loop_update_timer(loop, timer, &interval, &interval, false) >= 0);
+    pw_main_loop_run(main_loop);
 }
 
 int main(int argc, char **argv)
@@ -167,6 +229,10 @@ int main(int argc, char **argv)
     main_loop = pw_main_loop_new(NULL);
     CHECK(main_loop);
     struct pw_loop *loop = pw_main_loop_get_loop(main_loop);
+    if (argc == 2 && !strcmp(argv[1], "watch")) {
+        watch_graph(loop);
+        return 0;
+    }
     stream = pw_stream_new_simple(loop, "controlled-video",
         pw_properties_new(PW_KEY_MEDIA_CLASS, "Video/Source", PW_KEY_NODE_NAME, "isolated.synthetic",
                           PW_KEY_MEDIA_TYPE, "Video", PW_KEY_MEDIA_CATEGORY, "Playback", NULL),

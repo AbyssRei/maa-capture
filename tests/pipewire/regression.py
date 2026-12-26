@@ -23,6 +23,7 @@ METHOD_PIPEWIRE = 1 << 6
 POLICY_FRESH_ONLY, POLICY_DIAGNOSTICS = 8, 16
 NEW, REUSED, CONNECT_PENDING = 1, 2, 4
 LAYOUT_CHANGED, TARGET_CHANGED, CAPTURE_FAILED = 8, 9, 13
+SOURCE_MISMATCH = 7
 CANCELLED, DEADLINE_EXCEEDED, STALE = 15, 16, 17
 
 def client_ids(graph, pid):
@@ -49,18 +50,18 @@ class Scenario:
         self.manager = None
         self.worker = None
 
-    def start(self, name, args):
+    def start(self, name, args, stdin=subprocess.DEVNULL):
         log = (self.directory / (name + ".log")).open("wb")
         try:
             child = subprocess.Popen(args, cwd=self.directory, env=self.env, stdout=log,
-                                     stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
+                                     stderr=subprocess.STDOUT, stdin=stdin)
         finally:
             log.close()
         self.children.append(child)
         return child
 
-    def lines(self):
-        path = self.directory / "producer.log"
+    def lines(self, name='producer'):
+        path = self.directory / (name + '.log')
         if not path.exists():
             return []
         # Never infer a frame count from a truncated log.
@@ -92,7 +93,7 @@ class Scenario:
         (self.directory / "graph.json").write_text(json.dumps(summary, indent=2))
         return graph
 
-    def setup(self, fresh=False, age=0, timeout=0, wrong_order=False, fd_case=None):
+    def setup(self, fresh=False, age=0, timeout=0, wrong_order=False, fd_case=None, identity_case=None):
         self.daemon = self.start("pipewire", ["pipewire"])
         wait_until(lambda: self.alive(self.daemon) and (self.directory / "pipewire-0").is_socket(),
                    "private PipeWire socket")
@@ -125,6 +126,9 @@ class Scenario:
         options.policy.flags = POLICY_DIAGNOSTICS | (POLICY_FRESH_ONLY if fresh else 0)
         options.policy.max_sample_age_ns = age
         options.policy.capture_timeout_ns = timeout
+        if identity_case:
+            self.identity_options = options
+            return
         if fd_case:
             self.fd_options = options
             self.fd_case = fd_case
@@ -144,12 +148,16 @@ class Scenario:
                      if x["type"] == "PipeWire:Interface:Node"}
             assert nodes.get(self.node) in client_ids(graph, self.producer.pid), "unexpected video producer"
             receivers = client_ids(graph, os.getpid())
-            return any(x["type"] == "PipeWire:Interface:Link" and
-                       x["info"]["output-node-id"] == self.node and
-                       nodes.get(x["info"]["input-node-id"]) in receivers and
-                       x["info"]["state"] == "active" for x in graph)
+            for item in graph:
+                if item['type'] != 'PipeWire:Interface:Link':
+                    continue
+                info = item['info']
+                if (info['output-node-id'] == self.node and nodes.get(info['input-node-id']) in receivers
+                        and info['state'] == 'active'):
+                    return link_event(item['id'], self.node, info['input-node-id'])
+            return None
         self.active_link = active_link
-        wait_until(active_link, "active producer link")
+        return wait_until(active_link, "active producer link")
 
     def error(self):
         error = _new(F.MaaWSError)
@@ -505,7 +513,439 @@ def fd_ownership(s):
         assert copies(token) == {fd}
 
 
+def replace_producer(s, old):
+    s.producer.terminate()
+    s.producer.wait(timeout=4)
+    wait_until(lambda: not client_ids(s.graph(), s.producer.pid), 'old producer gone')
+    (s.directory / 'feed').touch()
+    replacement = s.start('replacement', [PRODUCER])
+    wait_until(lambda: s.alive(replacement) and any(line.startswith('target=') for line in s.lines('replacement')),
+               'replacement producer')
+    graph = s.graph()
+    clients = client_ids(graph, replacement.pid)
+    node = next(x for x in graph if x['type'].endswith(':Node') and x['info']['props'].get('client.id') in clients)
+    serial = node['info']['props']['object.serial']
+    print('replacement id/serial', s.node, old, '->', node['id'], serial, flush=True)
+    assert old != serial
+    return node['id']
+
+
+def same_number(s):
+    old = next(x['info']['props']['object.serial'] for x in s.graph() if x['id'] == s.node)
+    helper = Path(PRODUCER).with_name('maa_pipewire_state')
+    receiver = s.start('receiver', [str(helper), 'reopen', str(s.node)], stdin=subprocess.PIPE)
+    with receiver.stdin as command:
+        wait_until(lambda: s.alive(receiver) and 'receiver closed' in s.lines('receiver'), 'receiver close')
+        wait_until(lambda: not client_ids(s.graph(), receiver.pid), 'old receiver gone')
+        assert 'TX 1' in s.lines()
+        replacement_id = replace_producer(s, old)
+        assert replacement_id == s.node, ('node number not reused', s.node, replacement_id)
+        command.write(b'R')
+    assert receiver.wait(timeout=6) == 0, s.lines('receiver')
+    assert not any(line.startswith('TX ') for line in s.lines('replacement'))
+
+
+def source_identity(s, case):
+    import socket
+    options = s.identity_options
+    options.policy.connect_timeout_ns = 2_000_000_000
+    error = _new(F.MaaWSError)
+    if case == 'invalid':
+        for node in (0, 0xffffffff):
+            options.target.node_id = node
+            s.manager = lib.MaaWSManagerCreate(C.byref(options), C.byref(error))
+            assert not s.manager and error.code == 1, (node, error.code)
+        return
+    if case == 'first-timeout':
+        (s.directory / 'hold-first').touch()
+        options.policy.connect_timeout_ns = 1_000_000_000
+    if case.startswith('missing'):
+        options.target.node_id = 98765
+        assert not any(x['id'] == 98765 for x in s.graph())
+    with socket.socket(socket.AF_UNIX) as peer:
+        if case == 'missing-fd':
+            peer.connect(str(s.directory / 'pipewire-0'))
+            options.target.pipewire_fd = peer.fileno()
+        s.manager = lib.MaaWSManagerCreate(C.byref(options), C.byref(error))
+        assert s.manager, (error.code, error.message)
+    if case.startswith('missing'):
+        assert not lib.MaaWSManagerConnect(s.manager), 'accepted a different producer'
+        assert s.error()[0] == 5, s.error()
+        failure(s.capture(), (2,))
+        assert not any(line.startswith('TX ') for line in s.lines())
+        return
+    if case == 'first-timeout':
+        assert not lib.MaaWSManagerConnect(s.manager) and s.error()[0] == DEADLINE_EXCEEDED, s.error()
+        lines = s.lines()
+        assert any(line.strip() == 'state=streaming' for line in lines) and not any(line.startswith('TX ') for line in lines)
+    else:
+        assert lib.MaaWSManagerConnect(s.manager), s.error()
+        s.verify_link()
+        success(s.capture())
+        if case == 'dual':
+            first, s.manager = s.manager, None  # Only this finally owns the first handle.
+            try:
+                s.feed()
+                s.manager = lib.MaaWSManagerCreate(C.byref(options), C.byref(error))
+                assert s.manager and lib.MaaWSManagerConnect(s.manager), s.error()
+                success(s.capture())
+                graph = s.graph()
+                clients = client_ids(graph, os.getpid())
+                inputs = {x['id'] for x in graph if x['type'].endswith(':Node') and
+                          x['info']['props'].get('client.id') in clients}
+                assert len({x['info']['input-node-id'] for x in graph if x['type'].endswith(':Link') and
+                            x['info']['output-node-id'] == s.node and x['info']['input-node-id'] in inputs and
+                            x['info']['state'] == 'active'}) == 2
+            finally:
+                lib.MaaWSManagerDestroy(first)
+            frame = s.capture()
+            success(frame)
+            assert frame['flags'] == NEW
+            return
+        lib.MaaWSManagerInactive(s.manager)
+    if case == 'restart':
+        def cookie():
+            return next(x['info']['cookie'] for x in s.graph() if x['type'].endswith(':Core'))
+        previous = cookie()
+        for child in reversed(s.children):
+            child.terminate()
+            child.wait(timeout=4)
+        s.children = []
+        s.setup(identity_case=True)
+        current = cookie()
+        print('daemon restart: cookie/node', previous, options.target.node_id, '->', current, s.node)
+        assert previous != current
+        assert not lib.MaaWSManagerConnect(s.manager) and s.error()[0] == TARGET_CHANGED, s.error()
+        failure(s.capture(), (2,))
+        assert not any(line.startswith('TX ') for line in s.lines())
+    elif case == 'same':
+        s.feed()
+        assert lib.MaaWSManagerConnect(s.manager), s.error()
+        s.verify_link()
+        frame = s.capture()
+        success(frame)
+        assert frame['seq'] > 1 and not frame['flags'] & REUSED
+    else:
+        old = next(x['info']['props']['object.serial'] for x in s.graph() if x['id'] == s.node)
+        replace_producer(s, old)
+        assert not lib.MaaWSManagerConnect(s.manager)
+        assert s.error()[0] == TARGET_CHANGED, s.error()
+        failure(s.capture(), (2,))
+
+
+def link_event(link_id, output, receiver):
+    return f'link={link_id} output={output} input={receiver}'
+
+
+def external_route(s, case):
+    # setup() has already connected to A and verified the active link. Change
+    # only the private graph, not the receiver's requested serial or policy.
+    extra = case.startswith('extra-')
+    if extra:
+        # With both links active only one producer drives this graph. Don't
+        # ask the other producer to trigger a frame on a non-driving stream.
+        (s.directory / 'hold-first').touch()
+    other = s.start('other', [PRODUCER])
+    wait_until(lambda: s.alive(other) and any(line.startswith('target=') for line in s.lines('other')),
+               'second producer')
+    observer = s.start('observer', [PRODUCER, 'watch'])
+    wait_until(lambda: s.alive(observer) and 'synced' in s.lines('observer'), 'initial registry sync')
+
+    def node(graph, pid):
+        clients = client_ids(graph, pid)
+        result, = [x for x in graph if x['type'].endswith(':Node') and x['info']['props'].get('client.id') in clients]
+        return result
+
+    initial = s.graph()
+    requested = node(initial, s.producer.pid)
+    alternate = node(initial, other.pid)
+    receiver = node(initial, os.getpid())
+    a, b, sink = requested['id'], alternate['id'], receiver['id']
+    serial = requested['info']['props']['object.serial']
+    assert a == s.node != b and serial != alternate['info']['props']['object.serial']
+
+    def port(owner):
+        result, = [x['id'] for x in initial if x['type'].endswith(':Port') and x['info']['props'].get('node.id') == owner]
+        return result
+
+    def inputs(graph):
+        return [(x['id'], x['info']['output-node-id'], x['info']['state']) for x in graph
+                if x['type'].endswith(':Link') and x['info']['input-node-id'] == sink]
+
+    def check_target(graph):
+        current = node(graph, os.getpid())
+        props = current['info']['props']
+        assert current['id'] == sink and props['object.serial'] == receiver['info']['props']['object.serial']
+        assert str(props['target.object']) == str(serial)
+        for key in ('node.dont-fallback', 'node.dont-move', 'node.autoconnect'):
+            assert str(props[key]).lower() in ('true', '1'), key
+
+    def link(*args):
+        subprocess.run(['pw-link', *map(str, args)], env=s.env, cwd=s.directory, timeout=3, check=True)
+
+    def active(*sources):
+        def ready():
+            s.alive(s.producer)
+            s.alive(other)
+            s.alive(observer)
+            graph = s.graph()
+            routes = inputs(graph)
+            if sorted((source, state) for _, source, state in routes) != sorted((n, 'active') for n in sources):
+                return None
+            check_target(graph)
+            print('active inputs', sink, routes, flush=True)
+            return routes
+        return wait_until(ready, f'active inputs {sources}')
+
+    check_target(initial)
+    original, = inputs(initial)
+    assert original[1:] == (a, 'active') and 'TX 1' in s.lines()
+    events = s.lines('observer')
+    assert link_event(original[0], a, sink) in events[:events.index('synced')], events
+    if case != 'extra-pending':
+        first = s.capture()
+        success(first)
+        assert first['seq'] == 1
+    if not extra:
+        # Only stop this scenario's policy child. Its links normally disappear
+        # on exit; remove the original explicitly if it was left lingering.
+        paused = lib.mws_test_pw_pauses()
+        s.policy.terminate()
+        s.policy.wait(timeout=4)
+        remaining = inputs(s.graph())
+        if remaining:
+            assert len(remaining) == 1 and remaining[0][:2] == original[:2]
+            link('-d', original[0])
+        wait_until(lambda: not inputs(s.graph()) and lib.mws_test_pw_pauses() > paused, 'original route removed')
+        if case == 'relinked':
+            (s.directory / 'feed').touch()
+        else:
+            (s.directory / 'wrong-order').touch()
+    assert not lib.mws_test_pw_disconnects()
+    resumes = lib.mws_test_pw_resumes()
+    source = a if case == 'relinked' else b
+    # A new Link can reuse even the entire original tuple. Only events
+    # observed after the pre-command cursor can corroborate its new snapshot.
+    cursor = len(s.lines('observer'))
+    pending = s.async_capture() if case == 'extra-waiting' else None
+    link(port(source), port(sink))
+    routes = active(a, b) if extra else active(source)
+    if extra:
+        assert original in routes, routes
+    new_id, = [lid for lid, output, _ in routes if output == source]
+    expected = link_event(new_id, source, sink)
+    wait_until(lambda: s.alive(observer) and expected in s.lines('observer')[cursor:], expected)
+    if case == 'relinked':
+        wait_until(lambda: lib.mws_test_pw_resumes() > resumes, 'receiver observed restored A')
+        recovered = s.capture()
+        success(recovered)
+        assert recovered['seq'] > first['seq'] and recovered['sample_id'] > first['sample_id']
+        assert recovered['flags'] & NEW and not recovered['flags'] & REUSED
+        assert not lib.mws_test_pw_disconnects()
+        return
+    if case == 'replaced':
+        wait_until(lambda: s.alive(other) and 'TX 1' in s.lines('other'), 'wrong source actually sent a frame')
+    wait_until(lambda: lib.mws_test_pw_disconnects() > 0, 'receiver rejected the conflicting link')
+    if case == 'extra-removed':
+        conflict, = [lid for lid, output, _ in routes if output == b]
+        link('-d', conflict)
+        assert active(a) == [original]
+    for attempt in range(2):
+        result = s.finish_capture(pending) if pending and not attempt else s.capture()
+        failure(result, (SOURCE_MISMATCH,))
+        assert result['elapsed'] < 2, result
+    assert s.alive(other) and s.alive(s.producer)
+    if extra:
+        assert s.alive(s.policy) and not any(line.startswith('TX ') for line in s.lines('other'))
+
+
+def queued_route_frame(s, inject_failure):
+    import errno
+    lib.mws_test_pw_defer.argtypes = [C.c_int]
+    lib.mws_test_pw_defer.restype = lib.mws_test_pw_dispatch.restype = None
+    first = s.capture()
+    success(first)
+    assert first['seq'] == 1
+    buffers = lib.mws_test_pw_buffers()
+    assert buffers > 0
+    for cycle in range(3):
+        old = 2 * cycle + 2
+        before = lib.mws_test_pw_deferred()
+        lib.mws_test_pw_defer(int(inject_failure))
+        (s.directory / f'send{old}').touch()
+        wait_until(lambda: f'TX {old}' in s.lines() and lib.mws_test_pw_deferred() > before, 'deferred dequeue')
+        paused, resumed = lib.mws_test_pw_pauses(), lib.mws_test_pw_resumes()
+        (s.directory / f'phase{old - 1}').touch()
+        wait_until(lambda: lib.mws_test_pw_pauses() > paused, 'receiver route invalidation')
+        (s.directory / f'phase{old}').touch()
+        if not inject_failure:
+            wait_until(lambda: lib.mws_test_pw_resumes() > resumed and s.active_link(), 'receiver route recovery')
+        lib.mws_test_pw_dispatch()
+        result = s.capture()
+        assert 'error' in result, ('unexpected queued frame', result['seq'], result['flags'])
+        assert [line for line in s.lines() if line.startswith('TX ')] == [f'TX {i}' for i in range(1, old + 1)]
+        if inject_failure:
+            failure(result, (CAPTURE_FAILED,))
+            error = _new(F.MaaWSError)
+            assert lib.MaaWSManagerGetLastError(s.manager, C.byref(error))
+            assert error.native_code == errno.EIO and error.native_domain == b'errno'
+            failure(s.capture(), (CAPTURE_FAILED,))
+            return
+        failure(result, (LAYOUT_CHANGED, 11))
+        request = s.async_capture()
+        (s.directory / f'send{old + 1}').touch()
+        fresh = s.finish_capture(request)
+        success(fresh)
+        assert fresh['seq'] == old + 1 and fresh['flags'] == NEW
+        assert lib.mws_test_pw_buffers() == buffers, 'unexpected buffer pool replacement'
+
+
+def dual_feed_failure(s):
+    from unittest.mock import patch
+    # Count cleanup attempts without ever passing a freed handle to the SDK.
+    destroy = lib.MaaWSManagerDestroy
+    fault = RuntimeError('injected feed failure')
+    with patch.object(s, 'feed', side_effect=fault), patch.object(lib, 'MaaWSManagerDestroy') as calls:
+        try:
+            source_identity(s, 'dual')
+        except RuntimeError as exc:
+            assert exc is fault
+        else:
+            raise AssertionError('feed failure did not propagate')
+        finally:
+            s.close()
+            for handle in {call.args[0] for call in calls.call_args_list}:
+                destroy(handle)
+        calls.assert_called_once()
+
+
+def registry_disconnect(s):
+    import errno
+    import socket
+    options = s.identity_options
+    original, peer = socket.socketpair()
+    with original, peer:
+        options.target.pipewire_fd = original.fileno()
+        error = _new(F.MaaWSError)
+        s.manager = lib.MaaWSManagerCreate(C.byref(options), C.byref(error))
+        assert s.manager, error.message
+        original.close()
+        peer.settimeout(3)
+        received = []
+
+        def interrupt():
+            try:
+                received.append(peer.recv(16))
+            finally:
+                peer.close()
+
+        s.worker = threading.Thread(target=interrupt)
+        s.worker.start()
+        assert not lib.MaaWSManagerConnect(s.manager)
+        s.worker.join(4)
+        assert received and received[0]
+        lib.MaaWSManagerGetLastError(s.manager, C.byref(error))
+        assert (error.code, error.stage, error.native_code) == (CAPTURE_FAILED, 3, errno.EPIPE), s.error()
+        assert error.native_domain == b'errno'
+        assert not lib.MaaWSManagerConnect(s.manager) and s.error()[0] == 2
+
+
+def stream_fault(s, case):
+    if case == 'rollback-error':
+        config = s.directory / 'config/pipewire/client.conf.d'
+        config.mkdir(parents=True, exist_ok=True)
+        (config / '90-test.conf').write_text('stream.rules = [ { matches = [ { node.autoconnect = true } ] '
+                                            'actions = { update-props = { node.dont-move = false } } } ]')
+    helper = Path(PRODUCER).with_name('maa_pipewire_state')
+    receiver = s.start('receiver', [str(helper), case, str(s.node)])
+    assert receiver.wait(timeout=10) == 0, s.lines('receiver')
+    assert ('TX 1' in s.lines()) == (case != 'rollback-error'), s.lines()
+
+
+def conversion_pause(s):
+    helper = Path(PRODUCER).with_name('maa_pipewire_state')
+    receiver = s.start('receiver', [str(helper), 'conversion', str(s.node)])
+    assert receiver.wait(timeout=8) == 0, s.lines('receiver')
+    assert 'TX 1' in s.lines() and (s.directory / 'phase1').exists()
+
+
+def target_override(s, case):
+    import socket
+    other = s.start('other', [PRODUCER])
+    wait_until(lambda: s.alive(other) and any(line.startswith('target=') for line in s.lines('other')), 'second source')
+    graph = s.graph()
+    clients = client_ids(graph, other.pid)
+    second = next(x for x in graph if x['type'].endswith(':Node') and x['info']['props'].get('client.id') in clients)
+    a = next(x['info']['props']['object.serial'] for x in graph if x['id'] == s.node)
+    b = second['info']['props']['object.serial']
+    assert a != b and s.node != second['id']
+    watch = s.start('observer', [PRODUCER, 'watch'])
+
+    def synced(count):
+        wait_until(lambda: s.alive(watch) and s.lines('observer').count('synced') == count, 'registry sync')
+
+    synced(1)
+    # Only the receiver sees overrides. All other children keep s.env.
+    if case in ('node', 'node-fd', 'same'):
+        os.environ['PIPEWIRE_NODE'] = str(a if case == 'same' else b)
+    elif case == 'autoconnect':
+        os.environ['PIPEWIRE_AUTOCONNECT'] = 'false'
+    elif case == 'trailing':
+        os.environ['PIPEWIRE_PROPS'] = '{ media.name=ok } trailing'
+    elif case.startswith('rule'):
+        config = s.directory / 'config/pipewire/client.conf.d'
+        config.mkdir(parents=True, exist_ok=True)
+        update = 'node.dont-move = false' if case == 'rule-move' else f'target.object = "{b}"'
+        (config / '90-test.conf').write_text('stream.rules = [ { matches = [ { node.autoconnect = true } ] '
+                                            'actions = { update-props = { ' + update + ' } } } ]')
+    else:
+        props = {'props': f'target.object={b}', 'same-props': f'target.object={a}', 'ok': 'media.name=harmless',
+                 'duplicate': f'target.object={b} target.object={a}', 'bad': f'target.object={b} broken=',
+                 'delete': 'target.object=null', 'fallback': 'node.dont-fallback=false', 'move': 'node.dont-move=false',
+                 'legacy': f'node.target={second["id"]}'}
+        os.environ['PIPEWIRE_PROPS'] = '{ ' + props[case] + ' }'
+    options = s.identity_options
+    error = _new(F.MaaWSError)
+    with socket.socket(socket.AF_UNIX) as peer:
+        if case == 'node-fd':
+            peer.connect(str(s.directory / 'pipewire-0'))
+            options.target.pipewire_fd = peer.fileno()
+        s.manager = lib.MaaWSManagerCreate(C.byref(options), C.byref(error))
+        assert s.manager, error.message
+    connected = lib.MaaWSManagerConnect(s.manager)
+    lib.MaaWSManagerGetLastError(s.manager, C.byref(error))
+    (s.directory / 'sync').touch()
+    synced(2)
+    events = s.lines('observer')
+    print('override', case, 'sources', s.node, second['id'], 'events', events, 'error', error.code)
+    assert s.alive(other) and s.alive(s.producer)
+    assert not any(line.startswith('TX ') for line in s.lines('other'))
+    if case in ('ok', 'same', 'same-props'):
+        assert connected, s.error()
+        assert s.verify_link() in events, events
+        success(s.capture())
+        return
+    assert events == ['synced', 'synced'], events
+    assert not connected and (error.code, error.stage, error.native_code) == (7, 3, 0), s.error()
+    assert not any(line.startswith('TX ') for line in s.lines())
+    failure(s.capture(), (2,))
+    if case == 'node-fd':
+        assert not lib.MaaWSManagerConnect(s.manager) and s.error()[0] == 2
+    elif case == 'node':
+        del os.environ['PIPEWIRE_NODE']
+        assert lib.MaaWSManagerConnect(s.manager), s.error()
+        s.verify_link()
+        success(s.capture())
+
+
 def scenarios():
+    for case in ('connect-error', 'rollback-error', 'conversion-format'):
+        yield case, stream_fault, (case,), {'identity_case': True}
+    yield 'registry-disconnect', registry_disconnect, (), {'identity_case': True}
+    yield 'conversion-pause', conversion_pause, (), {'identity_case': True}
+    for case in ('node', 'node-fd', 'props', 'same', 'same-props', 'ok', 'duplicate', 'bad', 'delete', 'fallback',
+                 'move', 'legacy', 'rule', 'rule-move', 'autoconnect', 'trailing'):
+        yield 'override-' + case, target_override, (case,), {'identity_case': True}
     for mode, kwargs in (("normal", {}), ("fresh", {"fresh": True}),
                          ("age", {"age": 4_000_000_000}), ("short", {"age": 1_000_000_000})):
         yield mode, silence, (mode,), kwargs
@@ -518,6 +958,14 @@ def scenarios():
     yield "deadline", interruption, (False,), {"timeout": 200_000_000}
     yield "cancel", interruption, (True,), {}
     yield "consecutive", consecutive, (), {}
+    yield 'identity-dual-failure', dual_feed_failure, (), {'identity_case': True}
+    yield 'identity-same-number', same_number, (), {'identity_case': True}
+    for case in ('extra-waiting', 'extra-pending', 'extra-cached', 'extra-removed', 'replaced', 'relinked'):
+        yield 'route-' + case, external_route, (case,), {}
+    yield 'route-queued', queued_route_frame, (False,), {}
+    yield 'route-flush-failure', queued_route_frame, (True,), {}
+    for case in ('invalid', 'missing', 'missing-fd', 'same', 'replacement', 'first-timeout', 'restart', 'dual'):
+        yield 'identity-' + case, source_identity, (case,), {'identity_case': True}
     for case in ('errors', 'destroy', 'inactive', 'rollback', 'timeout', 'keep', 'reuse'):
         yield 'fd-' + case, fd_ownership, (), {'fd_case': case}
 
@@ -608,7 +1056,7 @@ else:
         report.mkdir(parents=True, exist_ok=True)
         (report / "runtime.txt").write_text(str(root))
     print("Protocol logs:", root, flush=True)
-    assert len(cases) == 29, "unexpected protocol scenario count"
+    assert len(cases) == 68, "unexpected protocol scenario count"
     for name in cases:
         if os.environ.get("MWS_PW_REPORT"):
             (report / "current.txt").write_text(name)

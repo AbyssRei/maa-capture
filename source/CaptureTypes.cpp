@@ -89,7 +89,7 @@ bool validate_options(const CaptureOptions& o, MaaWSError& e) {
         }
         return true;
     case MAA_WS_TARGET_PIPEWIRE:
-        if (t.window_id || t.process_id || t.source_key[0] || t.output_index || t.socket_name[0] || t.pipewire_fd < -1 || (!t.node_id && t.pipewire_fd < 0)) return invalid("Invalid PipeWire target");
+        if (t.window_id || t.process_id || t.source_key[0] || t.output_index || t.socket_name[0] || t.pipewire_fd < -1 || !t.node_id || t.node_id == UINT32_MAX) return invalid("Invalid PipeWire target");
         break;
     case MAA_WS_TARGET_WLR:
         if (t.window_id || t.process_id || t.source_key[0] || t.pipewire_fd || t.node_id || t.scope) return invalid("Invalid Wlr target");
