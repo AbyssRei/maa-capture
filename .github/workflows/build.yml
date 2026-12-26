@@ -176,6 +176,12 @@ jobs:
               if ($LASTEXITCODE) { throw 'Go cgo runtime failed' }
             } finally { Pop-Location }
           } finally { $env:PATH=$savedPath; $env:LIB=$savedLib; $env:MAA_WS_LIB=$savedNative; $env:CGO_ENABLED=$savedCgo; $env:CC=$savedCC }
+      - name: Classify synthetic FramePool close logs without desktop access
+        if: runner.os == 'Windows'
+        run: python -BI -m unittest discover -s tests -p test_framepool_close_log.py
+      - name: Check observation launcher without desktop access
+        if: runner.os == 'Windows'
+        run: python -BI -m unittest discover -s tests -p test_windows_observation.py
       - name: Check native-age diagnostic classification without desktop access
         if: runner.os == 'Windows'
         run: python -BI -m unittest discover -s tests -p test_native_age_diagnostic.py
