@@ -365,6 +365,9 @@ bool PipeWireScreencap::discard_queued_buffers()
             return false;
         }
     }
+    // Unregistered buffers cannot hold a queued payload, and PipeWire 1.6
+    // rejects time queries on a paused stream without buffers.
+    if (budget == 0) return true;
     pw_time snapshot {};
     const int rc = pw_stream_get_time_n(pw_stream_, &snapshot, sizeof(snapshot));
     if (rc < 0 || snapshot.avail_buffers) {
