@@ -467,31 +467,91 @@ PipeWireScreencap::PipeWireScreencap(CaptureTarget target)
 PipeWireScreencap::~PipeWireScreencap()
 {
     close();
+    ::pw_deinit();
+}
+
+// The borrowed socket may still have another owner. Closing our duplicate is
+// not a server-side barrier. Only dispatch this short-lived listener while
+// waiting; the stream, registry and route callbacks have already been removed.
+int PipeWireScreencap::drain_disconnect()
+{
+    struct Barrier {
+        pw_thread_loop* loop;
+        int seq = -1, error = 0;
+        bool done = false;
+    } barrier {pw_thread_loop_};
+    static const pw_core_events events {
+        .version = PW_VERSION_CORE_EVENTS,
+        .done = [](void* data, uint32_t id, int seq) {
+            auto& b = *static_cast<Barrier*>(data);
+            if (id == PW_ID_CORE && seq == b.seq) {
+                b.done = true;
+                pw_thread_loop_signal(b.loop, false);
+            }
+        },
+        .error = [](void* data, uint32_t id, int, int res, const char*) {
+            auto& b = *static_cast<Barrier*>(data);
+            if (id == PW_ID_CORE && res < 0) {
+                b.error = -res;
+                pw_thread_loop_signal(b.loop, false);
+            }
+        },
+    };
+    spa_hook listener {};
+    const int rc = pw_core_add_listener(pw_core_, &listener, &events, &barrier);
+    if (rc < 0) return -rc;
+    OnScopeLeave([&] { spa_hook_remove(&listener); });
+    barrier.seq = pw_core_sync(pw_core_, PW_ID_CORE, 0);
+    if (barrier.seq < 0) return -barrier.seq;
+    timespec until {};
+    const int clock = pw_thread_loop_get_time(pw_thread_loop_, &until, 250'000'000);
+    if (clock < 0) return -clock;
+    while (!barrier.done && !barrier.error) {
+        const int result = pw_thread_loop_timed_wait_full(pw_thread_loop_, &until);
+        if (result < 0 && result != -EINTR) return -result;
+    }
+    return barrier.error;
 }
 
 void PipeWireScreencap::close_internal()
 {
-    // Stop dispatch before detaching listeners. Route owns the Link and
-    // Registry proxies; release them and the Stream while Core is still alive.
-    // The pinned identity and any pending rollback error outlive this teardown.
-
+    if (!pw_thread_loop_ && !route_) return;
+    if (pw_thread_loop_) {
+        LoopLocker lock(pw_thread_loop_);
+        terminal_ = true;
+        connected_ = false;
+        wait_ = Wait::Disconnected;
+        incoming_.reset();
+        pw_thread_loop_signal(pw_thread_loop_, false);
+        const bool drain = loop_started_ && pw_stream_ && route_ && !route_->core_disconnected;
+        if (pw_core_) spa_hook_remove(&core_hook_);
+        if (pw_stream_) spa_hook_remove(&stream_hook_);
+        route_.reset();
+        if (pw_stream_) {
+            if (std::exchange(stream_connected_, false)) {
+                const int rc = pw_stream_disconnect(pw_stream_);
+                if (rc < 0) rollback_disconnect_error_ = -rc;
+            }
+            pw_stream_destroy(pw_stream_);
+            pw_stream_ = nullptr;
+        }
+        if (drain) {
+            const int err = drain_disconnect();
+            if (!rollback_disconnect_error_) rollback_disconnect_error_ = err;
+        }
+    }
+    // Only the owning API thread joins, never a callback or under the loop lock.
     if (loop_started_) {
         pw_thread_loop_stop(pw_thread_loop_);
         loop_started_ = false;
     }
-    if (pw_core_) spa_hook_remove(&core_hook_);
     route_.reset();
     route_error_ = 0;
     ++route_epoch_;
 
-    if (pw_stream_) {
-        spa_hook_remove(&stream_hook_);
-        pw_stream_destroy(pw_stream_);
-        pw_stream_ = nullptr;
-    }
-
     if (pw_core_) {
-        pw_core_disconnect(pw_core_);
+        const int rc = pw_core_disconnect(pw_core_);
+        if (rc < 0 && !rollback_disconnect_error_) rollback_disconnect_error_ = -rc;
         pw_core_ = nullptr;
     }
 
@@ -521,8 +581,7 @@ bool PipeWireScreencap::init()
         error_ = capture_error(MAA_WS_INVALID_STATE, MAA_WS_STAGE_CONNECT, "PipeWire rollback failed", method_);
         return false;
     }
-    if (connected_ && !resolve_on_connect_) return true;
-    resolve_on_connect_ = false;
+    if (connected_) return true;
     if (!check_authorization(error_)) return false;
     // Direct backend callers have no Manager guard. A failed attempt ends the
     // grant even before transfer; discard() is a no-op once PipeWire owns it.
@@ -530,7 +589,15 @@ bool PipeWireScreencap::init()
         if (authorization_.ready()) rollback_close_error_ = authorization_.discard();
     });
     // Clear native state only; the first attempt still needs its owned FD.
-    close_internal();
+    if (pw_thread_loop_ || route_) {
+        invalidate_session();
+        close_internal();
+        if (rollback_disconnect_error_) {
+            error_ = capture_error(MAA_WS_INTERNAL_ERROR, MAA_WS_STAGE_CONNECT,
+                                   "Cannot release previous PipeWire session", method_, rollback_disconnect_error_, "errno");
+            return false;
+        }
+    }
 
     if (lost_ || !pipewire_node_id_ || pipewire_node_id_ == PW_ID_ANY) {
         error_ = capture_error(lost_ ? MAA_WS_TARGET_CHANGED : MAA_WS_INVALID_ARGUMENT,
@@ -581,8 +648,8 @@ bool PipeWireScreencap::end_session()
 {
     std::lock_guard guard(capture_mutex_);
     const bool released = discard_authorization(MAA_WS_STAGE_CAPTURE, error_);
+    if (pw_thread_loop_ || route_) invalidate_session();
     close_internal();
-    invalidate_session();
     return released;
 }
 
@@ -593,12 +660,13 @@ void PipeWireScreencap::close()
 
 bool PipeWireScreencap::release_resources()
 {
+    std::lock_guard guard(capture_mutex_);
+    const auto stage = rollback_disconnect_error_ ? MAA_WS_STAGE_CONNECT : MAA_WS_STAGE_CAPTURE;
     const bool released = authorization_.daemon() ? ScreencapBase::release_resources() : end_session();
-    // init already tore down the native stream. Report the failed disconnect
-    // once, without retrying it or overwriting the Manager's primary error.
+    // Preserve the primary Manager error and report failed teardown only once.
     if (const int err = std::exchange(rollback_disconnect_error_, 0)) {
-        error_ = capture_error(MAA_WS_INTERNAL_ERROR, MAA_WS_STAGE_CONNECT,
-                               "Cannot disconnect rejected PipeWire stream", method_, err, "errno");
+        error_ = capture_error(MAA_WS_INTERNAL_ERROR, stage,
+                               "Cannot disconnect PipeWire stream", method_, err, "errno");
         return false;
     }
     return released;
@@ -611,23 +679,7 @@ bool PipeWireScreencap::connected() const
 
 void PipeWireScreencap::inactive()
 {
-    // A one-shot connection cannot be resumed, even after a failed first frame.
-    if (!authorization_.daemon()) {
-        close();
-        return;
-    }
-    if (!pw_stream_ || !pw_thread_loop_) {
-        return;
-    }
-
-    // 停流使 producer 停止渲染; 已停用时为 no-op
-    LoopLocker lock(pw_thread_loop_);
-    pw_stream_set_active(pw_stream_, false);
-    // Never resume an old route by ID. Re-enumerate against the persistent pin
-    // on the next connection, even if the paused stream still looks connected.
-    resolve_on_connect_ = true;
-    published_generation_ = 0;
-    frame_timeout_count_ = 0;
+    close();
 }
 
 // ===========================================================================
@@ -636,7 +688,7 @@ void PipeWireScreencap::inactive()
 
 std::optional<Image> PipeWireScreencap::capture_image()
 {
-    if ((resolve_on_connect_ || !pw_thread_loop_) && !init()) return {};
+    if (!pw_thread_loop_ && !init()) return {};
 
     LoopLocker lock(pw_thread_loop_);
     const auto stage = operation_ ? operation_->stage : MAA_WS_STAGE_CAPTURE;
@@ -994,10 +1046,12 @@ bool PipeWireScreencap::pw_connect_stream()
         return false;
     }
 
+    stream_connected_ = true;
     // Still under init's loop lock: do not wait, unlock or dispatch between
     // native connect and rejection. The registry Link check remains mandatory.
     if (!matches_target(pw_stream_get_properties(pw_stream_), pinned_->serial)) {
         reject_route(MAA_WS_SOURCE_MISMATCH);
+        stream_connected_ = false;
         const int disconnected = pw_stream_disconnect(pw_stream_);
         if (disconnected < 0) rollback_disconnect_error_ = -disconnected;
         return false;

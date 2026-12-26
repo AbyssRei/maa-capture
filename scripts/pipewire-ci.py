@@ -25,6 +25,7 @@ STATES = {"pipewire_state", "pipewire_commit_cancel", "pipewire_commit_deadline"
           "pipewire_fd_loop_failure", "pipewire_fd_context_failure",
           "pipewire_fd_manager_loop_failure", "pipewire_fd_manager_context_failure"}
 PROTOCOL = {"pipewire_protocol"}
+LIFECYCLE = {"lifecycle", "lifecycle-cancel", "lifecycle-grant", "cancel-disconnect-error"}
 SCENARIOS = {"normal", "fresh", "age", "short", "wrong-order-control", "color-only",
              "format-cycle", "deadline", "cancel", "consecutive", "route-queued", "route-flush-failure",
              "override-autoconnect", "override-trailing",
@@ -83,16 +84,16 @@ def diagnostic_lines(path):
         return None
 
 
-def executor_names():
+def executor_names(option="--list-scenarios"):
     return subprocess.check_output([sys.executable, "-B", str(FIXTURES / "regression.py"),
-                                    "--list-scenarios"], text=True).splitlines()
+                                    option], text=True).splitlines()
 
 
 def diagnostic_files(report, scenario):
-    for name in ("environment.txt", "current.txt", "passed.txt", "started.txt"):
+    for name in ("environment.txt", "current.txt", "passed.txt", "lifecycle.txt", "started.txt"):
         yield report / name, 65536
     roots = diagnostic_lines(report / "runtime.txt") or []
-    if scenario in SCENARIOS and len(roots) == 1 and re.fullmatch(r"/tmp/pwt-[a-z0-9_]+", roots[0]):
+    if scenario in SCENARIOS | LIFECYCLE and len(roots) == 1 and re.fullmatch(r"/tmp/pwt-[a-z0-9_]+", roots[0]):
         root = Path(roots[0])
         directory = root / scenario
         if not root.is_symlink() and not directory.is_symlink():
@@ -149,6 +150,10 @@ def summarize(report):
         print(f"- Protocol scenarios: {count}/{len(SCENARIOS)} unique completions")
         if count != len(passed):
             print("- Invalid scenario list: duplicate or unexpected names")
+    lifecycle = diagnostic_lines(report / "lifecycle.txt") or []
+    if len(current) == 1 and current[0] in LIFECYCLE and current[0] not in lifecycle:
+        failed = current[0]
+    print(f"- Lifecycle: {len(LIFECYCLE.intersection(lifecycle))}/{len(LIFECYCLE)} unique completions")
     if failed:
         print(f"- First incomplete scenario: `{failed}`")
     if os.environ.get("MWS_PW_FAILED") == "true":
@@ -168,6 +173,7 @@ def main():
             sys.stdout.buffer.write(data)
         case "inventory":
             require_exact(executor_names(), SCENARIOS)
+            require_exact(executor_names("--list-lifecycle"), LIFECYCLE)
             data = subprocess.check_output(["ctest", "--test-dir", sys.argv[2], "-L", "pipewire", "--show-only=json-v1"])
             require_exact([test["name"] for test in json.loads(data)["tests"]], STATES | PROTOCOL)
         case "state":
@@ -175,6 +181,7 @@ def main():
         case "protocol":
             validate_junit(report / "protocol.xml", PROTOCOL)
             require_exact(lines(report / "passed.txt"), SCENARIOS)
+            require_exact(lines(report / "lifecycle.txt"), LIFECYCLE)
         case "summary":
             summarize(report)
         case _:

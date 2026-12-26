@@ -633,6 +633,90 @@ def source_identity(s, case):
         failure(s.capture(), (2,))
 
 
+def receiver_state(s, receiver):
+    time.sleep(.15)
+    graph = s.graph()
+    state = next((x['info']['state'] for x in graph if x['id'] == receiver
+                  and x['type'].endswith(':Node')), None)
+    links = [x['id'] for x in graph if x['type'].endswith(':Link')
+             and x['info']['input-node-id'] == receiver]
+    clients = client_ids(graph, os.getpid())
+    print('inactive receiver', receiver, state, 'clients', clients, 'links', links)
+    return state is None and not links, clients
+
+
+def cancel_release(s):
+    receiver = int(s.verify_link().split('input=')[1])
+    interruption(s, True)
+    failure(s.capture(), (2,))
+    time.sleep(.85)
+    assert receiver_state(s, receiver) == (True, set())
+
+
+def grant_release(s):
+    import socket
+    options = s.identity_options
+    for attempt in range(2):
+        with socket.socket(socket.AF_UNIX) as peer:
+            peer.connect(str(s.directory / 'pipewire-0'))
+            options.target.pipewire_fd = peer.fileno()
+            error = _new(F.MaaWSError)
+            s.manager = lib.MaaWSManagerCreate(C.byref(options), C.byref(error))
+            assert s.manager and lib.MaaWSManagerConnect(s.manager), s.error()
+            receiver = int(s.verify_link().split('input=')[1])
+            success(s.capture())
+            lib.MaaWSManagerInactive(s.manager)
+            assert receiver_state(s, receiver)[0]
+            assert not lib.MaaWSManagerConnect(s.manager) and s.error()[0] == 2
+            lib.MaaWSManagerDestroy(s.manager)
+            s.manager = None
+            assert peer.getpeername() == str(s.directory / 'pipewire-0')
+        s.feed()
+
+
+def resources():
+    return tuple(len(os.listdir('/proc/self/' + part)) for part in ('fd', 'task'))
+
+
+def lifecycle(s):
+    frame = C.c_void_p()
+    assert lib.MaaWSManagerScreencap(s.manager, C.byref(frame))
+    try:
+        image = _new(F.MaaWSImageView)
+        sample = _new(F.MaaWSFrameSampleInfo)
+        assert lib.MaaWSFrameGetImage(frame, C.byref(image))
+        assert lib.MaaWSFrameGetSampleInfo(frame, C.byref(sample))
+        pixels = C.string_at(image.data, image.data_size)
+        session, seq = sample.session_id, pixels[1] ^ 90
+        s.feed()
+        for i in range(8):
+            receiver = int(s.verify_link().split('input=')[1])
+            live = resources()
+            lib.MaaWSManagerInactive(s.manager)
+            gone, clients = receiver_state(s, receiver)
+            stopped = resources()
+            lib.MaaWSManagerInactive(s.manager)
+            assert resources() == stopped
+            failure(s.capture(), (2,))
+            assert lib.MaaWSManagerConnect(s.manager), s.error()
+            # Alternate consuming and discarding the pending first frame.
+            if i % 2 == 0:
+                second = s.capture()
+                success(second)
+                print('session', session, '->', second['session'], 'fd/tasks', live, '->', stopped)
+                assert second['seq'] > seq and not second['flags'] & REUSED
+                assert second['session'] == session + (1 if i == 0 else 2)
+                session, seq = second['session'], second['seq']
+            assert gone and not clients and all(a > b for a, b in zip(live, stopped))
+            if not i:
+                baseline = stopped
+            assert baseline == stopped
+        assert lib.MaaWSFrameGetImage(frame, C.byref(image))
+        assert C.string_at(image.data, image.data_size) == pixels
+    finally:
+        lib.MaaWSFrameDestroy(frame)
+
+
 def link_event(link_id, output, receiver):
     return f'link={link_id} output={output} input={receiver}'
 
@@ -1002,6 +1086,17 @@ def supervise(name, directory):
         raise RuntimeError(f"{name} exited {status}")
 
 
+# Additional lifecycle checks run independently of the frozen protocol inventory.
+lifecycle_cases = {
+    'lifecycle': (lifecycle, (), {}),
+    'cancel-disconnect-error': (stream_fault, ('cancel-disconnect-error',), {'identity_case': True}),
+    'lifecycle-cancel': (cancel_release, (), {}),
+    'lifecycle-grant': (grant_release, (), {'identity_case': True}),
+}
+if sys.argv[1:] == ['--list-lifecycle']:
+    print(*lifecycle_cases, sep='\n')
+    sys.exit(0)
+
 if sys.argv[1:] == ["--list-scenarios"]:
     for name, *_ in scenarios():
         print(name)
@@ -1032,7 +1127,7 @@ if len(sys.argv) == 6:
     limit = 4 * 1024 * 1024
     resource.setrlimit(resource.RLIMIT_FSIZE, (limit if soft == resource.RLIM_INFINITY else min(soft, limit), hard))
     name = sys.argv[4]
-    body, args, kwargs = cases[name]
+    body, args, kwargs = (cases | lifecycle_cases)[name]
     lib = _loader.load()
     assert lib.MaaWSGetAbiVersion() == 4
     assert lib.MaaWSManagerGetAvailableMethods() & METHOD_PIPEWIRE
@@ -1066,4 +1161,13 @@ else:
             with (report / "passed.txt").open("a") as passed:
                 print(name, file=passed)
         print("PASSED", name, flush=True)
+    for name in lifecycle_cases:
+        if os.environ.get("MWS_PW_REPORT"):
+            (report / "current.txt").write_text(name)
+        print('LIFECYCLE', name, flush=True)
+        supervise(name, root / name)
+        if os.environ.get("MWS_PW_REPORT"):
+            with (report / "lifecycle.txt").open("a") as passed:
+                print(name, file=passed)
+        print('VERIFIED', name, flush=True)
     print("All PipeWire protocol scenarios passed", flush=True)

@@ -285,6 +285,8 @@ struct Fixture : PipeWireScreencap {
             error_ = capture_error(MAA_WS_TIMEOUT, MAA_WS_STAGE_CAPTURE, "injected silence", method_);
             return {};
         }
+        // Like capture_image() in the native backend, recreate a released session.
+        if (!connected()) PipeWireTestAccess::start(*this);
         PipeWireTestAccess::publish(*this);
         Image image(2, 2, 3);
         std::memset(image.data, 42, 12);
@@ -333,6 +335,26 @@ static void test_interruption(bool cancel) {
 int main(int argc, char** argv) {
     using namespace mws;
     try {
+        if (argc == 3 && !std::strcmp(argv[1], "cancel-disconnect-error")) {
+            static std::shared_ptr<CaptureCancellation> cancel;
+            g_log_sink = [](LogLevel, const std::string& message) {
+                std::fprintf(stderr, "%s\n", message.c_str());
+                if (message.find("event=manager_cleanup_failed") != std::string::npos &&
+                    message.find("native=5 domain=errno primary_preserved=1") != std::string::npos) ++cleanup_reports;
+            };
+            ScreencapMgr manager({CaptureTarget::pipewire(-1, std::stoul(argv[2])), Method_PipeWire});
+            cancel = manager.cancellation_handle();
+            mws_test_pw_before_conversion([] {
+                fault = Fault::Disconnect;
+                CHECK(cancel->request());
+            });
+            CHECK(!manager.connect() && manager.last_error().code == MAA_WS_CANCELLED);
+            CHECK(fault == Fault::None && cleanup_reports == 1 && !manager.connected());
+            manager.inactive();
+            CHECK(!manager.connect() && manager.last_error().code == MAA_WS_INVALID_STATE);
+            CHECK(cleanup_reports == 1);
+            return 0;
+        }
         if (argc == 3 && !std::strcmp(argv[1], "conversion-format")) {
             PipeWireScreencap unit(CaptureTarget::pipewire(-1, std::stoul(argv[2])));
             PipeWireTestAccess::conversion_format(unit);
