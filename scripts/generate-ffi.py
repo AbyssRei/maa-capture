@@ -1,4 +1,4 @@
-"""Generate fixed ABI 2 structure declarations from the public C source of truth."""
+"""Generate ABI structure declarations from the public C source of truth."""
 from pathlib import Path
 import re
 import sys

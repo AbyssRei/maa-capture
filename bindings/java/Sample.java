@@ -7,7 +7,7 @@ public class Sample {
         try(var m=new MaaCapture.Manager(MaaCapture.customTarget("test",8),0)){
             if(!m.registerCustomUnit("test",()->MaaCapture.providerFrame("test",new byte[]{10,20,30,(byte)255},1,1,4,4,8),()->++stopped[0])||!m.connect())throw new AssertionError("connect");
             var f=m.screencap();if(f==null||f.data()[0]!=10||f.channels()!=3||!MaaCapture.text(f.source().source_key).equals("test"))throw new AssertionError("frame");
-            if(f.sample().sample_id!=0||f.sample().sampled_at_ns!=0)throw new AssertionError("invented provider sampling");
+            if(f.sample().sample_id!=0||f.sample().sampled_at_ns!=0||f.sample().native_sampled_at_ns!=0||f.sample().native_clock!=0||f.sample().reserved!=0)throw new AssertionError("invented provider sampling");
             m.inactive();m.inactive();if(stopped[0]!=1)throw new AssertionError("cleanup");
         }
         var failure=new IllegalStateException("provider failed");
@@ -27,6 +27,6 @@ public class Sample {
                 if((MaaCapture.methodBehavior(16).flags&1)==0)throw new AssertionError("behavior");
             }
         }
-        System.out.println("Java ABI 2 OK");
+        System.out.println("Java ABI 3 OK");
     }
 }

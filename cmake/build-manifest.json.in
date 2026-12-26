@@ -1,7 +1,7 @@
 {
   "version": "@PROJECT_VERSION@",
   "commit": "@MWS_COMMIT@",
-  "abi": 2,
+  "abi": @MWS_ABI_VERSION@,
   "compiler": "@CMAKE_CXX_COMPILER_ID@ @CMAKE_CXX_COMPILER_VERSION@",
   "sdk": "@MWS_SDK@",
   "system": "@CMAKE_SYSTEM_NAME@",

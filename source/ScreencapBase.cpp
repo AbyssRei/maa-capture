@@ -165,8 +165,9 @@ std::optional<CaptureFrame> TargetScreencapBase::screencap() {
         }
         source_.limitations |= MAA_WS_LIMIT_VISIBLE_DESKTOP;
     }
-    // The sample time is taken before the backend reads pixels: readback time
-    // must not make a frame look younger than its pixels.
+    // Forget metadata from earlier attempts even if a backend does not report it.
+    native_sampled_at_ns_ = 0;
+    // Keep the library clock independent of the optional native sample time.
     const auto sampled_at_ns = capture_clock_ns();
     auto image = capture_image();
     if (operation_ && !operation_->check(error_,method_)) { invalidate_cache("interrupted"); return {}; }
@@ -205,7 +206,8 @@ std::optional<CaptureFrame> TargetScreencapBase::screencap() {
     source_.content_rect = { 0, 0, double(image->cols), double(image->rows) };
     source_.timestamp_ns = sampled_at_ns;
     CaptureFrame frame { std::move(*image), source_ };
-    frame.sample = {sizeof(MaaWSFrameSampleInfo), MAA_WS_SAMPLE_NEW, ++next_sample_, source_.timestamp_ns, 0, capture_session_};
+    frame.sample = {sizeof(MaaWSFrameSampleInfo), MAA_WS_SAMPLE_NEW, ++next_sample_, source_.timestamp_ns, 0, capture_session_,
+                    native_sampled_at_ns_, native_sampled_at_ns_ ? MAA_WS_NATIVE_CLOCK_WINDOWS_QPC : MAA_WS_NATIVE_CLOCK_UNKNOWN, 0};
     if (operation_ && !operation_->accepts(frame,error_)) return {};
     if (cache_timeout_) { cached_frame_ = frame; cached_frame_->image = frame.image.clone(); }
     return frame;

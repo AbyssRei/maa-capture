@@ -1,6 +1,6 @@
 //go:build windows && amd64
 
-// Package maa_capture provides the ABI 2 Windows x64 binding.
+// Package maa_capture provides the ABI 3 Windows x64 binding.
 package maa_capture
 
 import (
@@ -29,8 +29,8 @@ func load() (map[string]*syscall.LazyProc, error) {
 		return nil, fmt.Errorf("maa-capture binding native unknown: ABI query: %w", e)
 	}
 	value, _, _ := abi.Call()
-	if value != 2 {
-		return nil, fmt.Errorf("expected ABI 2, got %d", value)
+	if value != 3 {
+		return nil, fmt.Errorf("expected ABI 3, got %d", value)
 	}
 	for _, name := range []string{"MaaWSManagerCreate", "MaaWSManagerDestroy", "MaaWSManagerConnect", "MaaWSManagerScreencap", "MaaWSManagerRegisterCustomUnit", "MaaWSManagerGetLastError", "MaaWSManagerInactive", "MaaWSFrameGetImage", "MaaWSFrameGetInfo", "MaaWSFrameDestroy"} {
 		p := library.NewProc(name)

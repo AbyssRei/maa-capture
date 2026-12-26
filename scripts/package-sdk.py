@@ -6,6 +6,8 @@ import shutil
 import subprocess
 import tarfile
 import tempfile
+from abi_header import ABI_HEADER, abi_version
+
 ROOT=Path(__file__).resolve().parents[1]
 if __name__=="__main__":
     p=argparse.ArgumentParser(description=__doc__)
@@ -24,6 +26,14 @@ if __name__=="__main__":
     with tempfile.TemporaryDirectory() as folder:
         stage=Path(folder)/"maa-capture"
         subprocess.run(["cmake","--install",str(a.build),"--config","Release","--prefix",str(stage)],check=True)
+        abi=abi_version((stage/ABI_HEADER).read_bytes())
+        if info.get("abi")!=abi:
+            raise RuntimeError(f"Build manifest ABI {info.get('abi')} differs from installed header ABI {abi}")
+        # The SDK must retain the ABI-major loader name as well as the unversioned link.
+        if a.platform != "windows-x64":
+            abi_name=f"libmaa-capture.{abi}.dylib" if a.platform=="macos-arm64" else f"libmaa-capture.so.{abi}"
+            if not any(path.is_file() for path in stage.rglob(abi_name)):
+                raise RuntimeError(f"Installed SDK is missing ABI {abi} loader name: {abi_name}")
         # These files must come from the same commit as the binary.
         raw=subprocess.check_output(["git","archive","HEAD","bindings","sample","docs","README.md","LICENSE","CHANGELOG.md"],cwd=ROOT)
         import io

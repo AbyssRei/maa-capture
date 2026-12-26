@@ -79,6 +79,9 @@ pub sample_id: u64,
 pub sampled_at_ns: u64,
 pub delivered_at_ns: u64,
 pub session_id: u64,
+pub native_sampled_at_ns: u64,
+pub native_clock: u32,
+pub reserved: u32,
 }
 #[repr(C)]
 #[derive(Clone, Copy)]

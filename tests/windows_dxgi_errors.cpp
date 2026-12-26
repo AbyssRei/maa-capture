@@ -25,6 +25,7 @@ struct State {
     int devices = 0, released_devices = 0, released_contexts = 0, duplications = 0, released_duplications = 0;
     int output_descriptions = 0, client_queries = 0, origin_queries = 0;
     DWORD last_error = ERROR_SUCCESS;
+    int64_t present_ticks = 0;
     // ROI fixture: 4x2 BGRA with four padding bytes at the end of each GPU row.
     unsigned char pixel[40] {9, 27, 81, 255, 2, 4, 8, 255};
 } state;
@@ -71,8 +72,10 @@ struct Resource {
 };
 struct Duplication {
     Resource resource;
-    HRESULT AcquireNextFrame(UINT, DXGI_OUTDUPL_FRAME_INFO*, Resource** out) {
+    HRESULT AcquireNextFrame(UINT, DXGI_OUTDUPL_FRAME_INFO* info, Resource** out) {
         ++state.acquisitions;
+        info->LastPresentTime.QuadPart = state.present_ticks;
+        info->LastMouseUpdateTime.QuadPart = 123;
         if (state.fail == Failure::acquire) return DXGI_ERROR_DEVICE_REMOVED;
         if (state.fail == Failure::access_lost) return DXGI_ERROR_ACCESS_LOST;
         *out = &resource;
@@ -233,7 +236,23 @@ public:
         source_.desktop_rect = {0, 0, 1, 1};
         source_.pixel_width = source_.pixel_height = 1;
     }
+    uint64_t native_ns() const { return native_sampled_at_ns_; }
 };
+
+bool check_native_time() {
+    state = {};
+    LARGE_INTEGER frequency {};
+    if (!QueryPerformanceFrequency(&frequency) || frequency.QuadPart <= 0) return false;
+    Capture capture;
+    state.present_ticks = frequency.QuadPart;
+    const bool present = capture.capture_image() && capture.native_ns() == 1'000'000'000;
+    state.present_ticks = 0;
+    const bool pointer_only = capture.capture_image() && capture.native_ns() == 0;
+    state.present_ticks = -1;
+    const bool invalid = capture.capture_image() && capture.native_ns() == 0;
+    std::printf("DXGI clock: present=%d pointer_only_unknown=%d invalid_unknown=%d\n", present, pointer_only, invalid);
+    return present && pointer_only && invalid;
+}
 
 bool check(const char* name, Failure injected, uint32_t code, HRESULT native, const char* step,
            int acquired = 0, int frames = 0, int textures = 0, int maps = 0) {
@@ -357,6 +376,7 @@ bool check_compact_window_roi() {
 int main(int argc, char** argv) {
     if (argc == 2 && std::strcmp(argv[1], "recovery") == 0) return check_all_recovery() ? 0 : 1;
     bool ok = check_compact_window_roi();
+    ok &= check_native_time();
     ok &= check_all_recovery();
     ok &= check("texture interface", Failure::query, MAA_WS_CAPTURE_FAILED, E_NOINTERFACE, "ID3D11Texture2D", 1, 1);
     ok &= check("staging allocation", Failure::staging, MAA_WS_CAPTURE_FAILED, E_OUTOFMEMORY, "CreateTexture2D", 1, 1, 1);

@@ -1,4 +1,4 @@
-"""Load a matching ABI 2 library before configuring any changed prototypes."""
+"""Load a matching ABI 3 library before configuring any changed prototypes."""
 from __future__ import annotations
 import ctypes
 import os
@@ -27,8 +27,8 @@ def _validate(lib, path):
         abi = lib.MaaWSGetAbiVersion
         abi.argtypes,abi.restype = [],ctypes.c_uint32
         generation = abi()
-        if generation != 2:
-            raise RuntimeError(f"expected ABI 2, got {generation}")
+        if generation != 3:
+            raise RuntimeError(f"expected ABI 3, got {generation}")
         from . import _ffi as F
         query = lib.MaaWSGetRuntimeInfo
         query.argtypes,query.restype = [ctypes.POINTER(F.MaaWSRuntimeInfo)],ctypes.c_uint8
@@ -36,7 +36,7 @@ def _validate(lib, path):
         info.struct_size = ctypes.sizeof(info)
         if lib.MaaWSGetRuntimeInfo(ctypes.byref(info)):
             native = info.version.decode()
-            if info.abi_version != 2:
+            if info.abi_version != 3:
                 raise RuntimeError("runtime ABI disagrees with query")
         else:
             raise RuntimeError("native runtime query failed")

@@ -1,4 +1,4 @@
-"""ABI 2 manager. Every returned frame owns copied bytes and frozen metadata."""
+"""ABI 3 manager. Every returned frame owns copied bytes and frozen metadata."""
 from __future__ import annotations
 import ctypes as C
 from dataclasses import dataclass

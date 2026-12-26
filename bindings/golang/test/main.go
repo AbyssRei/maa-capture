@@ -45,7 +45,7 @@ func main() {
 	if e != nil || f.Data[0] != 10 || f.Channels != 3 {
 		panic(fmt.Sprintf("invalid frame: %+v, error=%v, native=%+v", f, e, manager.LastError()))
 	}
-	if f.Sample.Sample_id != 0 || f.Sample.Sampled_at_ns != 0 {
+	if f.Sample.Sample_id != 0 || f.Sample.Sampled_at_ns != 0 || f.Sample.Native_sampled_at_ns != 0 || f.Sample.Native_clock != 0 || f.Sample.Reserved != 0 {
 		panic("invented provider sampling")
 	}
 	manager.Inactive()
@@ -97,5 +97,5 @@ func main() {
 			panic("behavior")
 		}
 	}
-	fmt.Println("Go cgo ABI 2 OK")
+	fmt.Println("Go cgo ABI 3 OK")
 }

@@ -1,4 +1,4 @@
-//! ABI 2 explicit targets and owned frames. Windows x64 runtime support.
+//! ABI 3 explicit targets and owned frames. Windows x64 runtime support.
 pub mod types;
 pub use types::*;
 use std::ffi::{c_char,c_void,CString};
@@ -24,8 +24,7 @@ unsafe extern "C" {
     fn MaaWSManagerInactive(h:*mut c_void);
     fn MaaWSManagerRegisterCustomUnit(h:*mut c_void,key:*const c_char,scope:u32,valid:u32,cb:*const Callbacks,ctx:*mut c_void)->u8;
 }
-// Resolve additive symbols only after feature negotiation so the new binding
-// can still load an ABI 2 library that predates these extensions.
+// Resolve additive symbols only when advertised by the ABI 3 library.
 #[cfg(windows)]
 fn extension(name:&[u8])->*const c_void {
     #[link(name="kernel32")]
@@ -54,7 +53,7 @@ impl Drop for CancelInner {fn drop(&mut self){unsafe{(self.free)(self.handle)}}}
 pub struct Cancellation(Arc<CancelInner>);
 impl Cancellation {pub fn request(&self)->bool{unsafe{(self.0.request)(self.0.handle)!=0}}}
 pub fn method_behavior(method:u64)->Result<MaaWSMethodBehavior,String>{
-    if unsafe{MaaWSGetAbiVersion()}!=2||unsafe{MaaWSGetApiFeatures()}&64==0{return Err("Native library does not support method behavior queries".into());}
+    if unsafe{MaaWSGetAbiVersion()}!=3||unsafe{MaaWSGetApiFeatures()}&64==0{return Err("Native library does not support method behavior queries".into());}
     let address=extension(b"MaaWSGetMethodBehavior\0");if address.is_null(){return Err("Native behavior symbol missing".into());}
     type Query=unsafe extern "C" fn(u64,*mut MaaWSMethodBehavior,*mut MaaWSError)->u8;
     let query=unsafe{std::mem::transmute::<*const c_void,Query>(address)};
@@ -110,7 +109,7 @@ impl Manager {
     pub fn new_advanced(target:Target,methods:u64,policy:CapturePolicy)->Result<Self,String>{Self::new_internal(target,methods,false,Some(policy))}
     fn new_internal(target:Target,methods:u64,framepool_cache:bool,policy:Option<CapturePolicy>)->Result<Self,String>{
         if !cfg!(all(target_os="windows",target_arch="x86_64")){return Err("Rust binding runtime supports Windows x64".into());}
-        if unsafe{MaaWSGetAbiVersion()}!=2{return Err("maa-capture binding requires ABI 2".into());}
+        if unsafe{MaaWSGetAbiVersion()}!=3{return Err("maa-capture binding requires ABI 3".into());}
         let scope=target.0.scope;
         let options=MaaWSCaptureOptions{struct_size:size_of::<MaaWSCaptureOptions>() as u32,reserved:0,target:target.0,methods};
         let mut e:MaaWSError=zero();e.struct_size=size_of::<MaaWSError>() as u32;

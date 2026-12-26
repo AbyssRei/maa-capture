@@ -79,7 +79,7 @@ public long flags;
 public MaaWSMethodBehavior() { super(); }
 public MaaWSMethodBehavior(Pointer p) { super(p); read(); }
 }
-@Structure.FieldOrder({"struct_size","flags","sample_id","sampled_at_ns","delivered_at_ns","session_id"})
+@Structure.FieldOrder({"struct_size","flags","sample_id","sampled_at_ns","delivered_at_ns","session_id","native_sampled_at_ns","native_clock","reserved"})
 public static class MaaWSFrameSampleInfo extends Structure {
 public int struct_size;
 public int flags;
@@ -87,6 +87,9 @@ public long sample_id;
 public long sampled_at_ns;
 public long delivered_at_ns;
 public long session_id;
+public long native_sampled_at_ns;
+public int native_clock;
+public int reserved;
 public MaaWSFrameSampleInfo() { super(); }
 public MaaWSFrameSampleInfo(Pointer p) { super(p); read(); }
 }

@@ -88,11 +88,20 @@ else()
     endif()
 endif()
 
+# Use the public header for both the loader identity and build provenance.
+set(MWS_ABI_HEADER "${CMAKE_CURRENT_SOURCE_DIR}/include/maa-capture/CaptureTypes.h")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${MWS_ABI_HEADER}")
+file(STRINGS "${MWS_ABI_HEADER}" MWS_ABI_LINE REGEX "^#define[ \t]+MAA_WS_ABI_VERSION[ \t]+[1-9][0-9]*u[ \t]*$")
+if(NOT MWS_ABI_LINE MATCHES "^#define[ \t]+MAA_WS_ABI_VERSION[ \t]+([1-9][0-9]*)u[ \t]*$")
+    message(FATAL_ERROR "Expected exactly one ABI version in ${MWS_ABI_HEADER}")
+endif()
+set(MWS_ABI_VERSION "${CMAKE_MATCH_1}")
+
 add_library(maa-capture SHARED ${MWS_SOURCES})
 add_library(maa-capture::maa-capture ALIAS maa-capture)
 set_target_properties(maa-capture PROPERTIES
     VERSION ${PROJECT_VERSION}
-    SOVERSION 2
+    SOVERSION ${MWS_ABI_VERSION}
     WINDOWS_EXPORT_ALL_SYMBOLS ON
     CXX_EXTENSIONS OFF
     OBJCXX_STANDARD 20

@@ -88,8 +88,8 @@ public sealed class Manager:IDisposable {
     public IReadOnlyList<CallbackFailure> LastCallbackErrors(){lock(callbackErrorGate)return Array.AsReadOnly(callbackErrors.ToArray());}
     public Manager(CaptureTarget target,ulong methods=0,bool framepoolCache=false,CapturePolicy? policy=null) {
         if (!OperatingSystem.IsWindows() || RuntimeInformation.ProcessArchitecture!=Architecture.X64) throw new PlatformNotSupportedException("C# binding supports Windows x64");
-        try { if(Native.MaaWSGetAbiVersion()!=2)throw new InvalidOperationException("maa-capture binding requires ABI 2"); }
-        catch(EntryPointNotFoundException e) {throw new InvalidOperationException("Native library lacks ABI 2 query",e);}
+        try { if(Native.MaaWSGetAbiVersion()!=3)throw new InvalidOperationException("maa-capture binding requires ABI 3"); }
+        catch(EntryPointNotFoundException e) {throw new InvalidOperationException("Native library lacks ABI 3 query",e);}
         Native.VerifySymbols();
         features=Native.MaaWSGetApiFeatures();
         this.target=target;
@@ -111,7 +111,7 @@ public sealed class Manager:IDisposable {
     public bool Connect(){ResetCallbackErrors();bool result=Native.MaaWSManagerConnect(Handle)!=0;GC.KeepAlive(this);return result;}
     public Cancellation CancellationHandle(){if((features&128)==0)throw new NotSupportedException("Native library does not support cancellation");return new(Native.MaaWSManagerGetCancellationHandle(Handle));}
     public static MaaWSMethodBehavior MethodBehavior(ulong method){
-        if(Native.MaaWSGetAbiVersion()!=2||(Native.MaaWSGetApiFeatures()&64)==0)throw new NotSupportedException("Native library does not support method behavior queries");
+        if(Native.MaaWSGetAbiVersion()!=3||(Native.MaaWSGetApiFeatures()&64)==0)throw new NotSupportedException("Native library does not support method behavior queries");
         var behavior=Abi.New<MaaWSMethodBehavior>();var error=Abi.New<MaaWSError>();
         if(Native.MaaWSGetMethodBehavior(method,ref behavior,ref error)==0)throw new InvalidOperationException(Abi.Text(error.message));return behavior;
     }

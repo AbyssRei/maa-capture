@@ -1,4 +1,4 @@
-"""Explicit targets, immutable snapshots and owned capture frames (ABI 2)."""
+"""Explicit targets, immutable snapshots and owned capture frames (ABI 3)."""
 from ._types import (CaptureTarget,MonitorTarget,WindowTarget,PipeWireTarget,WlrTarget,CustomTarget,
     Rect,Image,SourceInfo,FrameSampleInfo,CaptureFrame,MonitorInfo,MonitorSnapshot,MethodCapabilities,MethodBehavior,CapturePolicy,RuntimeInfo,
     CaptureError,CaptureException,provider_frame)

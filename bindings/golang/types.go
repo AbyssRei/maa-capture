@@ -66,6 +66,9 @@ Sample_id uint64
 Sampled_at_ns uint64
 Delivered_at_ns uint64
 Session_id uint64
+Native_sampled_at_ns uint64
+Native_clock uint32
+Reserved uint32
 }
 type MaaWSMonitorInfo struct {
 Struct_size uint32

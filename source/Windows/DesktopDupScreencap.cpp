@@ -1,4 +1,5 @@
 #include "maa-capture/Windows/DesktopDupScreencap.h"
+#include "NativeSampleClock.hpp"
 
 #include "maa-capture/Windows/HwndUtils.hpp"
 #include "maa-capture/Logger.h"
@@ -384,7 +385,13 @@ std::optional<Image> DesktopDupScreencap::screencap_impl()
     OnScopeLeave([&]() { d3d_context_->Unmap(readable_texture_, 0); });
 
     Image mat = Image::wrap(texture_desc_.Height, texture_desc_.Width, 4, mapped.pData, mapped.RowPitch);
-    return mat.clone();
+    auto image = mat.clone();
+    // Pointer-only updates report LastPresentTime == 0. Do not substitute
+    // the mouse timestamp or carry over the preceding desktop present.
+    LARGE_INTEGER frequency {};
+    native_sampled_at_ns_ = frame_info.LastPresentTime.QuadPart > 0 && QueryPerformanceFrequency(&frequency)
+        ? mws::detail::native_counter_to_ns(frame_info.LastPresentTime.QuadPart, frequency.QuadPart) : 0;
+    return image;
 }
 
 MWS_NS_END

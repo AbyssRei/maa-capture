@@ -1,6 +1,7 @@
 // Execute production worker, setup, capture and cleanup with native API substitutes.
 #include "maa-capture/Windows/SafeDXGI.hpp"
 #include "maa-capture/CaptureControl.hpp"
+#include "../source/Windows/NativeSampleClock.hpp"
 #include "maa-capture/Logger.h"
 #include <dwmapi.h>
 #include <roapi.h>
@@ -133,7 +134,7 @@ struct Frame {
     }
     auto SystemRelativeTime() const {
         if (state.input == Input::timestamp_throws) throw NativeError{E_UNEXPECTED};
-        return std::chrono::nanoseconds(state.acquired_frames);
+        return std::chrono::duration<int64_t, std::ratio<1, 10'000'000>>(state.acquired_frames);
     }
     auto ContentSize() const {
         if (state.input == Input::content_size_throws) throw NativeError{E_FAIL};
@@ -392,6 +393,7 @@ struct TargetScreencapBase {
     const uint64_t method_ = MAA_WS_METHOD_FRAMEPOOL;
     MaaWSFrameInfo source_ {};
     uint64_t process_identity_ = 0, capture_session_ = 1, next_sample_ = 0;
+    uint64_t native_sampled_at_ns_ = 0;
     uint64_t replay_count_ = 0, invalidation_count_ = 0;
     bool diagnostics_ = false, cache_timeout_ = false;
     std::optional<CaptureFrame> cached_frame_;
@@ -623,7 +625,8 @@ static bool check_idle_refresh_replay() {
     int before;
     {
         std::lock_guard lock(capture.capture_mutex_);
-        if (!first || !state.arrived) return false;
+        if (!first || !state.arrived || first->sample.native_clock != MAA_WS_NATIVE_CLOCK_WINDOWS_QPC ||
+            first->sample.native_sampled_at_ns != uint64_t(state.acquired_frames) * 100) return false;
         before = state.polls;
         state.pixel[0] = 42;
         state.queued_frame = true;
@@ -651,11 +654,15 @@ static bool check_idle_refresh_replay() {
     const auto replay = capture.screencap();
     const bool reused = replay && !replay->image.empty() && replay->image.data[0] == 42 &&
         replay->sample.flags == MAA_WS_SAMPLE_REUSED && replay->sample.sample_id == first->sample.sample_id + 1 &&
-        replay->sample.session_id == first->sample.session_id && replay->sample.sampled_at_ns >= first->sample.sampled_at_ns;
+        replay->sample.session_id == first->sample.session_id && replay->sample.sampled_at_ns >= first->sample.sampled_at_ns &&
+        replay->sample.native_clock == MAA_WS_NATIVE_CLOCK_WINDOWS_QPC &&
+        replay->sample.native_sampled_at_ns == first->sample.native_sampled_at_ns + 100;
     if (reused) replay->image.data[0] = 111; // The client's copy must not mutate the cache.
     const auto again = capture.screencap();
     const bool ok = reused && again && again->image.data[0] == 42 && again->sample.sample_id == replay->sample.sample_id &&
-        again->sample.sampled_at_ns == replay->sample.sampled_at_ns && first->image.data[0] == 9 &&
+        again->sample.sampled_at_ns == replay->sample.sampled_at_ns &&
+        again->sample.native_sampled_at_ns == replay->sample.native_sampled_at_ns && again->sample.native_clock == replay->sample.native_clock &&
+        first->image.data[0] == 9 &&
         state.maps == 2 && state.unmaps == 2 && state.creations == 1 && capture.last_error().code == MAA_WS_OK;
     if (!ok) std::fputs("Idle refresh: replay did not preserve latest pixels, sample identity, or buffer ownership\n", stderr);
     return ok;

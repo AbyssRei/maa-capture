@@ -1,8 +1,8 @@
 #pragma once
 #include <stdint.h>
-/* ABI 2: fixed-width fields and NUL-terminated UTF-8 arrays. Capacities include
+/* Fixed-width fields and NUL-terminated UTF-8 arrays. Capacities include
  * NUL. Initialize struct_size to sizeof(struct); reserved fields must be zero. */
-#define MAA_WS_ABI_VERSION 2u
+#define MAA_WS_ABI_VERSION 3u
 #define MAA_WS_KEY_CAPACITY 512
 #define MAA_WS_METHOD_NONE 0ULL
 #define MAA_WS_METHOD_AUTO 0ULL
@@ -98,6 +98,8 @@
 #define MAA_WS_SAMPLE_NEW 1u
 #define MAA_WS_SAMPLE_REUSED 2u
 #define MAA_WS_SAMPLE_CONNECT_PENDING 4u
+#define MAA_WS_NATIVE_CLOCK_UNKNOWN 0u
+#define MAA_WS_NATIVE_CLOCK_WINDOWS_QPC 1u
 typedef uint8_t MaaWSBool;
 typedef uint64_t MaaWSMethod;
 typedef struct MaaWSRect_ { double x, y, width, height; } MaaWSRect;
@@ -119,7 +121,7 @@ typedef struct MaaWSCaptureOptions_ {
     MaaWSCaptureTarget target;
     uint64_t methods; /* zero = automatic selection within target scope */
 } MaaWSCaptureOptions;
-/* Additive ABI 2 extension. Existing structures and entry semantics stay fixed. */
+/* Independent policy; its layout and the original creation entry are unchanged. */
 typedef struct MaaWSCapturePolicy_ {
     uint32_t struct_size, reserved;
     uint64_t flags;
@@ -137,6 +139,10 @@ typedef struct MaaWSMethodBehavior_ {
 typedef struct MaaWSFrameSampleInfo_ {
     uint32_t struct_size, flags;
     uint64_t sample_id, sampled_at_ns, delivered_at_ns, session_id;
+    /* Native clock ticks converted to nanoseconds. Zero and UNKNOWN mean no
+     * native timestamp. Do not compare this value with the library clock. */
+    uint64_t native_sampled_at_ns;
+    uint32_t native_clock, reserved;
 } MaaWSFrameSampleInfo;
 typedef struct MaaWSMonitorInfo_ {
     uint32_t struct_size, index, identity_scope, primary;

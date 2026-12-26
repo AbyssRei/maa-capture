@@ -8,12 +8,14 @@ import tomllib
 import zipfile
 import hashlib
 import json
+from abi_header import ABI_HEADER, abi_version
 
 ROOT = Path(__file__).resolve().parents[1]
 project = tomllib.loads((ROOT / "bindings/python/pyproject.toml").read_text(encoding="utf-8"))["project"]
 repository_url = "https://github.com/AbyssRei/maa-capture"
 version = project["version"]
 require_native = "--require-native" in sys.argv[1:]
+expected_abi = abi_version((ROOT / ABI_HEADER).read_bytes()) if require_native else None
 native = ("windows-x64/maa-capture.dll", "linux-x64/libmaa-capture.so", "macos-arm64/libmaa-capture.dylib")
 dist = Path(sys.argv[1] if len(sys.argv) > 1 else "dist-pypi")
 
@@ -38,7 +40,10 @@ with zipfile.ZipFile(wheel) as archive:
             assert archive.getinfo("maa_capture/_native/" + library).file_size > 0, library
             platform = library.split("/")[0]
             manifest = json.loads(archive.read(f"maa_capture/_native/{platform}/build-manifest.json"))
-            assert manifest["abi"] == 2 and manifest["version"] == version
+            assert type(manifest["abi"]) is int and manifest["abi"] == expected_abi, (
+                f"{platform}: expected ABI {expected_abi}, got {manifest['abi']}"
+            )
+            assert manifest["version"] == version
             assert hashlib.sha256(archive.read("maa_capture/_native/" + library)).hexdigest() == manifest["native_sha256"]
 
 sdist = dist / f"maa_capture-{version}.tar.gz"
@@ -53,7 +58,10 @@ with tarfile.open(sdist) as archive:
             assert archive.getmember(prefix + "src/maa_capture/_native/" + library).size > 0, library
             platform = library.split("/")[0]
             manifest = json.loads(archive.extractfile(prefix + f"src/maa_capture/_native/{platform}/build-manifest.json").read())
-            assert manifest["abi"] == 2 and manifest["version"] == version
+            assert type(manifest["abi"]) is int and manifest["abi"] == expected_abi, (
+                f"{platform}: expected ABI {expected_abi}, got {manifest['abi']}"
+            )
+            assert manifest["version"] == version
             assert hashlib.sha256(archive.extractfile(prefix + "src/maa_capture/_native/" + library).read()).hexdigest() == manifest["native_sha256"]
 
 print(f"Python {version}: wheel and sdist metadata and description repository links OK")
