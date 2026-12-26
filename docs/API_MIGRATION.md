@@ -20,15 +20,15 @@
 
 `protected_content_status` 为独立三态：0 未知、1 系统未报告遮罩、2 系统报告遮罩。Windows DXGI 声明 `MAA_WS_FEATURE_PROTECTED_CONTENT`（8192），并按帧填充 `protected_content_status`。缺少能力位的运行库、其他后端及自定义来源按 UNKNOWN 处理。1 仅表示系统未报告遮罩，2 表示系统报告遮罩；窗口裁剪继承整个输出的报告，不表示窗口内一定有遮罩。不要把结构中有字段当作可用能力。详见[集成契约](INTEGRATION.md)。
 
-### PipeWire（仅隔离测试库）
+### PipeWire（Linux 编入时）
 
-正式 SDK 不编入 PipeWire；请求 PipeWire 缓存会失败。
+Linux 正式 SDK 在探测到 libpipewire-0.3 ≥ 1.1.0 与 libdrm 时编入 PipeWire 后端；未编入的运行库请求 PipeWire 目标或 PipeWire 缓存会失败。
 
-静态画面无新帧时返回 `MAA_WS_TIMEOUT`。调用方应处理超时并继续等待，或在可接受旧像素时先检查方法和 `MAA_WS_FEATURE_PIPEWIRE_CACHE`，再将 `MAA_WS_POLICY_PIPEWIRE_CACHE` 加到创建策略的 `flags`（Python：`CapturePolicy(pipewire_cache=True)`）。正式 SDK 不提供该能力，不要无条件打开。
+静态画面无新帧时返回 `MAA_WS_TIMEOUT`。调用方应处理超时并继续等待，或在可接受旧像素时先检查方法和 `MAA_WS_FEATURE_PIPEWIRE_CACHE`，再将 `MAA_WS_POLICY_PIPEWIRE_CACHE` 加到创建策略的 `flags`（Python：`CapturePolicy(pipewire_cache=True)`）。仅在运行时声明该能力位时开启，不要无条件打开。
 
 显式缓存仍先等新帧，不限制连续回放次数。要限制旧帧年龄，请设置 `max_sample_age_ns`；`fresh_only` 禁止回放。`REUSED` 不代表新取样，不能用交付时间判断像素年龄。操作总期限先到或取消时仍应处理 `DEADLINE_EXCEEDED` 或 `CANCELLED`，而不是按普通静默重试。详见[集成契约](INTEGRATION.md)。
 
-### PipeWire 停用（仅隔离测试库）
+### PipeWire 停用（Linux 编入时）
 
 C/C++ 与六语言绑定使用统一的停用接口和采样类型。停用结束当前会话；重复停用不重复释放，取图前必须重新连接。普通 daemon 同一 Manager 重连仍校验原来源，成功后 `session_id` 推进，不沿用上一会话的暂存帧或缓存。已交给调用方的独立帧仍可读。FD 授权是一次性的：停用后须用新授权创建新 Manager，原件由调用方管理，不应按进程级客户端是否消失判断流是否释放。Manager 操作仍须串行；跨线程中断使用取消句柄。清理失败后销毁并重建 Manager，不要重试旧授权。此停用行为独立于是否开启缓存。
 

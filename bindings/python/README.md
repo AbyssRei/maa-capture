@@ -20,7 +20,8 @@ with Manager(CaptureOptions(target=MonitorTarget(items[0].monitor_key))) as capt
 
 `MonitorTarget` 必须来自设备 key；`WindowTarget(window_id, platform, process_id=0)`
 显式区分 Windows(1) 与 macOS(2)。Linux 使用
-`WlrTarget(socket_name="", output_index=0)`；正式 SDK 不支持 PipeWire 目标。
+`WlrTarget(socket_name="", output_index=0)`；编译期编入 PipeWire 的 Linux 运行库可使用
+`PipeWireTarget(fd, node_id)`（`fd=-1` 使用普通 daemon，非负 fd 为外部授权句柄）。
 创建后更换来源需要关闭并新建管理器。methods=0 表示按目标自动选择，
 显式方法中任何不可用或跨范围位都会失败。
 
@@ -59,6 +60,6 @@ with Manager(CaptureOptions(target=CustomTarget("example"))) as manager:
 仅显式指定 `--output`、`--image-output`、`--log-output` 时写文件。
 `CapturePolicy` 包含 FramePool/DXGI 缓存、严格后台、fresh-only、诊断、独立的库侧/原生年龄以及连接/取图/首帧超时（纳秒，0 不限制）。非零 `max_native_sample_age_ns` 要求功能位 16384；缺位时绑定抛出 `RuntimeError`。有能力位且配置传给原生创建时，自定义来源或无可信原生时间的授权方法集合会引发 `CaptureException`（`error.code == 3`，`UNSUPPORTED_OPTION`）；显式指定未知、未编入（如 FramePool OFF 时指定 FramePool）或超出目标范围的方法则为 `error.code == 4`（`METHOD_UNAVAILABLE`）。两种年龄同时设置时均须满足，原生年龄不退回库侧时间。
 
-正式 SDK 的 Python 绑定会在原生创建前以 `RuntimeError` 拒绝 `pipewire_cache`（标志 32）。仅 Linux 隔离库可使用 `PipeWireTarget(fd=-1, node_id=...)` 或调用方已有的有效 FD；非负原件在创建期间须保持有效，由调用方关闭。默认静默超时 `screencap()` 返回 `None`，`last_error().code` 为 11；只有显式 `pipewire_cache=True` 才允许有效旧样本标记为 `REUSED` 后回放。
+运行库未报告 PipeWire 方法或功能位 4096 时，Python 绑定会在原生创建前以 `RuntimeError` 拒绝 `pipewire_cache`（标志 32）与 `PipeWireTarget`。编译期编入 PipeWire 的 Linux 正式运行库报告功能位 4096，可使用 `PipeWireTarget(fd=-1, node_id=...)` 或调用方已有的有效 FD；非负原件在创建期间须保持有效，由调用方关闭。默认静默超时 `screencap()` 返回 `None`，`last_error().code` 为 11；只有显式 `pipewire_cache=True` 才允许有效旧样本标记为 `REUSED` 后回放。
 
 `frame.sample.protected_content_status` 为 `ProtectedContentStatus` 三态：`UNKNOWN`、`NOT_REPORTED_MASKED`、`MASKED`；未知编码视为 UNKNOWN。功能位 4096、8192、16384 分别代表 PipeWire 缓存、保护内容状态、原生年龄；实际功能须查询运行时，不可仅凭 ABI 推断。

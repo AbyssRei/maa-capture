@@ -1,7 +1,7 @@
 # 构建与验证
 
 需要 CMake 3.21+、C++20；Windows SDK 10.0.22000+ 可启用 FramePool，
-macOS 需要 14+ SDK 和 ScreenCaptureKit；Linux 的 Wlr 按 wayland-client 探测启用；ABI 4 正式构建不编入 PipeWire，请求 MWS_ENABLE_PIPEWIRE=ON 也不会启用。
+macOS 需要 14+ SDK 和 ScreenCaptureKit；Linux 的 Wlr 按 wayland-client 探测启用；Linux 正式构建在探测到 libpipewire-0.3 ≥ 1.1.0 与 libdrm 时编入 PipeWire（`MWS_ENABLE_PIPEWIRE` 默认 ON，可设为 OFF 关闭），未探测到时明确不报告该方法与缓存能力位。
 
 ```powershell
 python scripts/check-project.py
@@ -14,9 +14,9 @@ ctest --test-dir build -C Release --output-on-failure
 Linux/macOS 省略 -A x64。MWS_ENABLE_FRAMEPOOL=OFF 可检查关闭后端的能力报告；
 须构建完整测试目标后运行 ctest。MWS_BUILD_SAMPLES/MWS_BUILD_TESTS 控制消费者与回归。
 
-### Linux 隔离 PipeWire 回归
+### Linux PipeWire 回归
 
-在普通用户会话中安装 PipeWire ≥ 1.1.0（隔离库使用 `pw_properties_update_string_checked`）、配套 SPA 和 libdrm 开发包，以及 `pipewire`、`pw-dump`、`pw-link`、支持 `-p policy` 的 WirePlumber、`dbus-run-session` 和 Python 3.12+。以下命令只增加测试目标，不改变正常 SDK 的方法列表；不需要 Portal 或屏幕共享权限。
+在普通用户会话中安装 PipeWire ≥ 1.1.0（使用 `pw_properties_update_string_checked`）、配套 SPA 和 libdrm 开发包，以及 `pipewire`、`pw-dump`、`pw-link`、支持 `-p policy` 的 WirePlumber、`dbus-run-session` 和 Python 3.12+。以下命令额外构建带测试事件接口的私有测试库 `maa_pipewire_isolated` 与协议/状态测试；测试库不安装，也不改变正式 SDK 的方法列表与能力位；不需要 Portal 或屏幕共享权限。
 
 ```sh
 cmake -S . -B build-pw -G Ninja -DCMAKE_BUILD_TYPE=Release -DMWS_BUILD_PIPEWIRE_TESTS=ON
@@ -43,9 +43,9 @@ ctest --test-dir build-pw -L pipewire --output-on-failure
 - `pipewire_route_unknown`：缺失或无法解析输入编号的链接不能证明来源冲突，也不能证明无关。暂停交付并废弃旧样本，等所有此类链接移除后，只有原路由仍有效且队列清理成功才恢复。已确认的冲突仍终止捕获。
 - `pipewire_protocol`：独立 D-Bus、每场景私有 PipeWire 和 WirePlumber、合成 MemFd 视频节点与真实 Manager C 接口。测试完成后关闭私有进程，保留日志。
 
-隔离库的 FD 路径：`pipewire_fd = -1` 明确选择普通 daemon；非负 FD 只在创建 Manager 期间借用，库使用 `F_DUPFD_CLOEXEC` 复制。原件始终由调用方关闭，建议创建返回后尽快关闭；副本与原件共享底层连接，不得并行操作。未连接即停用或销毁会放弃副本；首次连接尝试结束后授权不可复用，重新连接须使用新授权和新 Manager。7 个 `fd-*` 场景以私有 socket 验证复制失败、未连接销毁和停用、移交前后回滚、原件保留及数字复用；移交后超时使用不应答的 socket 对，不依赖路由策略。不代表真实 Portal 授权或服务端节点清理已验收。
+PipeWire 的 FD 路径：`pipewire_fd = -1` 明确选择普通 daemon；非负 FD 只在创建 Manager 期间借用，库使用 `F_DUPFD_CLOEXEC` 复制。原件始终由调用方关闭，建议创建返回后尽快关闭；副本与原件共享底层连接，不得并行操作。未连接即停用或销毁会放弃副本；首次连接尝试结束后授权不可复用，重新连接须使用新授权和新 Manager。7 个 `fd-*` 场景以私有 socket 验证复制失败、未连接销毁和停用、移交前后回滚、原件保留及数字复用；移交后超时使用不应答的 socket 对，不依赖路由策略。不代表真实 Portal 授权或服务端节点清理已验收。
 
-隔离库要求明确的 Node ID（不接受 0 或 `PW_ID_ANY`）。后端从捕获连接自己的 Registry 取得节点 64 位 `object.serial` 和 Core cookie，首次取得完整证据时固定，首帧失败或停用不解除。按 serial 定向连接，检查本接收端的实际输入链接；不接受额外输入或未验证路由上的帧。路由恢复不使旧样本重新有效。10 个 `identity-*` 场景覆盖无效编号、两种连接模式的缺失目标、同源重连、来源替换、首帧超期后替换、daemon 重启、双 Manager 共存及第二个 Manager 创建前供帧失败时的单次销毁。
+PipeWire 要求明确的 Node ID（不接受 0 或 `PW_ID_ANY`）。后端从捕获连接自己的 Registry 取得节点 64 位 `object.serial` 和 Core cookie，首次取得完整证据时固定，首帧失败或停用不解除。按 serial 定向连接，检查本接收端的实际输入链接；不接受额外输入或未验证路由上的帧。路由恢复不使旧样本重新有效。10 个 `identity-*` 场景覆盖无效编号、两种连接模式的缺失目标、同源重连、来源替换、首帧超期后替换、daemon 重启、双 Manager 共存及第二个 Manager 创建前供帧失败时的单次销毁。
 
 `registry-disconnect` 让私有 socket 对端收到握手数据后断开，要求 CONNECT 保留 `EPIPE` 且授权不可重用。`conversion-pause` 在直接 C++ 取图离开 loop 锁后、像素转换前触发真实暂停，验证转换后的路由、格式代次复验拒绝失效样本。公共层的最终复验仍独立执行。
 
@@ -69,13 +69,13 @@ Link ERROR、已确认的来源冲突等直接终止当前路由，不进入上�
 
 身份保证从库首次解析开始，不追溯此前的编号复用。cookie 不是授权凭据；仅验证当前连接可见的直接链接，不跟踪中间处理节点。受限 Portal 中证据不足时不交付，仍需实机验收。链接确认前到达的帧会被丢弃，若来源不再供帧则可能超时。普通 daemon 停用时结束会话并释放流，下一次连接重新解析且会话代次推进。
 
-隔离库默认严格等待；显式缓存才允许回放。`strict-consecutive` 验证连续四次超时，`cached-consecutive` 验证连续四次回放。
+PipeWire 默认严格等待；显式缓存才允许回放。`strict-consecutive` 验证连续四次超时，`cached-consecutive` 验证连续四次回放。
 
 ### PipeWire CI 与失败诊断
 
-[主工作流](../.github/workflows/build.yml)中的 `pipewire-regression` 在 `ubuntu-26.04` 独立 runner 上与三平台构建并行，限时 15 分钟。只构建隔离库、状态测试、FD 所有权测试、路由测试与生产者，不安装到 SDK，不参与制品聚合。该任务失败会阻止 Release 和 PyPI，不阻塞其他构建及 wheel 验证，不在 macOS 自动重试范围内。
+[主工作流](../.github/workflows/build.yml)中的 `pipewire-regression` 在 `ubuntu-26.04` 独立 runner 上与三平台构建并行，限时 15 分钟。只构建带测试事件接口的私有测试库 `maa_pipewire_isolated`、状态测试、FD 所有权测试、路由测试与生产者，不安装到 SDK，不参与制品聚合；Linux 正式 SDK 的 PipeWire 后端另由三平台 `build` 任务在 `ubuntu-latest` 编译并运行常规 CTest 与绑定回归。该任务失败会阻止 Release 和 PyPI，不阻塞其他构建及 wheel 验证，不在 macOS 自动重试范围内。
 
-[验收脚本](../scripts/pipewire-ci.py)核对 CTest 名单、两份 JUnit 和 68 个主场景、4 个生命周期场景和 34 个策略场景的独立完成名单；缺项、重复、额外项目或跳过均不能通过。验收名单与执行器有意独立维护：`--list-scenarios`、`--list-lifecycle`、`--list-policy` 只枚举，不加载原生库或启动媒体实例；新增场景须同步更新双方。先核对原始 JUnit 中的全部用例和汇总，再逐项确认执行状态，不能过滤失败项后再比较。CTest 汇总必须包含与用例数一致的 `tests` 和值为零的 `failures`、`disabled`、`skipped`；`errors` 可省略，出现时必须为零。每个场景独立进程组，使用短路径私有 socket；通过进程身份、策略元数据和活动链接核实连接。隔离库的测试接口记录原生等待、格式变化、断连、路由及缓冲注册事件，并仅在指定场景注入转换前暂停、延迟出队和刷新失败；正式库不导出这些符号。指定场景复跑时在三个路径参数后追加 `--only 场景名...`，复用正式监督器的环境清理、私有目录与进程组，不允许同时设置 `MWS_PW_REPORT`，不计入全量验收。单场景上限 35 秒，协议入口上限 300 秒；不在取图仍运行时销毁 Manager。
+[验收脚本](../scripts/pipewire-ci.py)核对 CTest 名单、两份 JUnit 和 68 个主场景、4 个生命周期场景和 34 个策略场景的独立完成名单；缺项、重复、额外项目或跳过均不能通过。验收名单与执行器有意独立维护：`--list-scenarios`、`--list-lifecycle`、`--list-policy` 只枚举，不加载原生库或启动媒体实例；新增场景须同步更新双方。先核对原始 JUnit 中的全部用例和汇总，再逐项确认执行状态，不能过滤失败项后再比较。CTest 汇总必须包含与用例数一致的 `tests` 和值为零的 `failures`、`disabled`、`skipped`；`errors` 可省略，出现时必须为零。每个场景独立进程组，使用短路径私有 socket；通过进程身份、策略元数据和活动链接核实连接。私有测试库的测试接口记录原生等待、格式变化、断连、路由及缓冲注册事件，并仅在指定场景注入转换前暂停、延迟出队和刷新失败；正式库不导出这些符号。指定场景复跑时在三个路径参数后追加 `--only 场景名...`，复用正式监督器的环境清理、私有目录与进程组，不允许同时设置 `MWS_PW_REPORT`，不计入全量验收。单场景上限 35 秒，协议入口上限 300 秒；不在取图仍运行时销毁 Manager。
 
 本地复跑 CI 的检查步骤时使用新目录，先完成上面的配置和构建。以下命令从仓库根目录执行：
 

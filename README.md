@@ -5,7 +5,7 @@
 
 - Windows：严格按显示器设备 key 捕获；支持窗口 GDI、FramePool、DXGI 裁剪、PrintWindow、ScreenDC。FramePool 和 DXGI 可显式设置[严格原生采样年龄上限](docs/INTEGRATION.md)，默认关闭。
 - macOS 14+：ScreenCaptureKit 显示器/窗口捕获，按过滤器的 point/pixel 比例请求原生网格。
-- Linux：支持已编入的 Wlr 会话输出；PipeWire 仅供隔离回归，不编入正式 SDK；稳定显示器身份查询返回不支持。
+- Linux：支持已编入的 Wlr 会话输出；构建时探测到 libpipewire-0.3 ≥ 1.1.0 与 libdrm 时编入 PipeWire 目标（可用 `MWS_ENABLE_PIPEWIRE=OFF` 关闭），默认严格等待、显式缓存才回放；稳定显示器身份查询返回不支持。
 - C++、Python 提供完整快照、能力、错误及帧接口；其余绑定声明 Windows x64 的基本目标、回调、取帧和关闭接口。
 
 ```python

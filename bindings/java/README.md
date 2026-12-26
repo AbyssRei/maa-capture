@@ -12,7 +12,7 @@ java --enable-native-access=ALL-UNNAMED "-Djna.library.path=../../build/Release"
 
 需要 ABI 4 原生库；其他代际会在调用创建接口前拒绝。`Manager` 只接受 `CaptureOptions`，仅传目标时方法和策略默认为零，`CapturePolicy` 的六项依次为标志、库侧最大年龄、原生最大年龄、连接超时、取图超时和首帧超时；时长为纳秒，0 表示不设限。Java `long` 为有符号值，所有时长必须在 0 到 Long.MAX_VALUE 范围内。两个年龄限制同时设置时均须满足；原生时钟与库侧时钟不可直接比较。`POLICY_PIPEWIRE_CACHE` 为独立许可，不得绕过 `POLICY_FRESH_ONLY`；当前 Windows 原生库不支持该许可。原生库负责验证目标、方法及后端能力。
 
-采样信息的 `MaaCapture.protectedContentStatus(frame.sample())` 返回 UNKNOWN、NOT_REPORTED_MASKED 或 MASKED。Windows DXGI 按帧报告整个输出的遮罩状态，窗口 ROI 沿用该报告，不能定位遮罩；NOT_REPORTED_MASKED 不保证像素完整，MASKED 不改变截图成败。其他后端、自定义来源、缺少能力位 8192 的运行库或未知编码均按 UNKNOWN 处理。绑定仅支持 Windows x64；正式原生库不编入 PipeWire，不提供 Portal FD 路径。
+采样信息的 `MaaCapture.protectedContentStatus(frame.sample())` 返回 UNKNOWN、NOT_REPORTED_MASKED 或 MASKED。Windows DXGI 按帧报告整个输出的遮罩状态，窗口 ROI 沿用该报告，不能定位遮罩；NOT_REPORTED_MASKED 不保证像素完整，MASKED 不改变截图成败。其他后端、自定义来源、缺少能力位 8192 的运行库或未知编码均按 UNKNOWN 处理。绑定仅支持 Windows x64；不提供 PipeWire 目标或 Portal FD 路径。
 
 目标通过 customTarget/monitorTarget/windowTarget 显式创建；
 Manager 使用 AutoCloseable，screencap 返回复制后的 CaptureFrame。

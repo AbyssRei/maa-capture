@@ -31,7 +31,7 @@
 
 库侧年龄与严格原生采样年龄是两个独立的纳秒上限，0 不限制；同时设置时必须同时满足。严格原生年龄要求运行库声明功能位 16384，并使用可信的 FramePool 或 DXGI 原生时间，不退回库侧时间。缺位时绑定拒绝非零请求。有能力位时，原生创建对自定义 provider 或授权方法均无可信时间的请求返回 `UNSUPPORTED_OPTION`（3）；显式指定未知、未编入（例如 FramePool OFF 时指定 FramePool）或超出目标范围的方法则返回 `METHOD_UNAVAILABLE`（4）。各绑定沿用已有的创建错误接口，可能在调用原生前拒绝配置。`fresh_only` 和缓存策略不放宽年龄检查。
 
-正式 SDK 不提供 PipeWire 或显式 PipeWire 缓存。仅 Linux 隔离库支持 PipeWire 默认严格等待和显式缓存，可用 C/C++ 或 Python 验证；其余五种绑定的支持范围为 Windows x64，不将策略字段视为 Linux 支持。参见[集成契约](../docs/INTEGRATION.md)。
+Linux 正式 SDK 在编译期探测到 libpipewire-0.3 ≥ 1.1.0 与 libdrm 时编入 PipeWire 后端，报告 `MAA_WS_FEATURE_PIPEWIRE_CACHE`（4096）与 PipeWire 方法，支持默认严格等待及显式缓存；未编入时不报告并拒绝 PipeWire 目标与缓存。Python 可在编入 PipeWire 的 Linux 运行库上使用 `PipeWireTarget` 和 `pipewire_cache`；其余五种绑定的支持范围为 Windows x64，不提供 PipeWire 目标，不将策略字段视为 Linux 支持。参见[集成契约](../docs/INTEGRATION.md)。
 取消句柄独立于 Manager，须按对应绑定的 close/Dispose/AutoCloseable/Drop 契约释放。
 
 ### 自定义 provider 的生命周期和错误
