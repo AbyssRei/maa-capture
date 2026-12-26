@@ -451,9 +451,10 @@ struct FramePoolScreencap : TargetScreencapBase {
     std::pair<int, int> last_capture_size_ {};
     uint64_t (*strict_native_now_ns_)() = nullptr;
     int64_t native_sample_time_ = 0;
-    RECT captured_bounds_ {};
+    bool capturing_sample_ = false;
     bool idle_refresh_ = false;
     std::shared_ptr<std::atomic_bool> frame_ready_, source_closed_;
+    bool source_closed_requires_reconnect_ = false;
     ~FramePoolScreencap();
     void inactive();
     bool validate_pending_frame(const CaptureFrame&) override;
@@ -602,8 +603,12 @@ static bool check_closed_with_queued_frame(Input timing, int expected_maps) {
         state.maps == expected_maps && state.unmaps == expected_maps && state.acquired_frames == 2 &&
         state.teardown == "csap" && !state.closed && !state.arrived;
     state.input = Input::valid;
+    const auto blocked = capture.capture_image();
+    const bool needs_reconnect = !blocked && error_matches(capture.last_error(), MAA_WS_TARGET_CHANGED, "closed");
+    capture.inactive();
     const auto retry = capture.capture_image();
-    const bool ok = rejected && retry && !retry->empty() && capture.last_error().code == MAA_WS_OK && state.creations == 2;
+    const bool ok = rejected && needs_reconnect && retry && !retry->empty() &&
+        capture.last_error().code == MAA_WS_OK && state.creations == 2;
     if (!ok) std::fprintf(stderr, "Closed with queued frame %d: frame=%d code=%u maps/unmaps=%d/%d teardown=%s\n",
         static_cast<int>(timing), bool(queued), error.code, state.maps, state.unmaps, state.teardown.c_str());
     return ok;
@@ -1208,6 +1213,18 @@ static bool check_idle_refresh_failure(Input input, uint32_t code, const char* s
         state.maps == (input == Input::map_denied ? 2 : 1) && state.unmaps == 1 &&
         state.teardown == (tears_down ? "csap" : "");
     state.input = Input::no_update;
+    if (input == Input::target_closed) {
+        // Closed remains latched until inactive(); reconnect is refused rather than silently retrying.
+        const auto blocked = capture.screencap();
+        const bool rejected = !blocked && error_matches(capture.last_error(), MAA_WS_TARGET_CHANGED, "closed");
+        capture.inactive();
+        const auto next = capture.screencap();
+        const bool ok = invalidated && rejected && !next && !capture.cached_frame_ &&
+            error_matches(capture.last_error(), MAA_WS_TIMEOUT, "timed out");
+        if (!ok) std::fprintf(stderr, "Idle %s: rejected=%d background=%u foreground=%u replay=%d teardown=%s\n",
+            step, rejected, background.code, capture.last_error().code, bool(next), state.teardown.c_str());
+        return ok;
+    }
     const auto next = capture.screencap();
     const bool ok = invalidated && !next && !capture.cached_frame_ &&
         error_matches(capture.last_error(), MAA_WS_TIMEOUT, "timed out");

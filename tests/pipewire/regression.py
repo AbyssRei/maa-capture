@@ -548,16 +548,6 @@ def strict_consecutive(s):
     recovery(s, first)
 
 
-# Baseline only: the pre-D01 contract is still callable with the old library.
-def consecutive(s):
-    first = s.capture()
-    success(first)
-    for _ in range(3):
-        reused(first, s.capture())
-    failure(s.capture(), (CAPTURE_FAILED,))
-    recovery(s, first)
-
-
 def cycle(s):
     s.event("switch")
     s.event("restore")
@@ -1340,10 +1330,7 @@ if len(sys.argv) == 6:
     limit = 4 * 1024 * 1024
     resource.setrlimit(resource.RLIMIT_FSIZE, (limit if soft == resource.RLIM_INFINITY else min(soft, limit), hard))
     name = sys.argv[4]
-    if name == 'consecutive':  # Direct baseline probe only, never run against D01 in CI.
-        body, args, kwargs = consecutive, (), {}
-    else:
-        body, args, kwargs = (cases | lifecycle_cases | policy_cases)[name]
+    body, args, kwargs = (cases | lifecycle_cases | policy_cases)[name]
     lib = _loader.load()
     assert lib.MaaWSGetAbiVersion() == 4
     assert lib.MaaWSManagerGetAvailableMethods() & METHOD_PIPEWIRE
@@ -1369,7 +1356,7 @@ else:
     print("Protocol logs:", root, flush=True)
     if selected_cases:
         for name in selected_cases:
-            if name not in cases | lifecycle_cases | policy_cases and name != 'consecutive':
+            if name not in cases | lifecycle_cases | policy_cases:
                 raise SystemExit(f'Unknown scenario: {name}')
             supervise(name, root / name)
             print('VERIFIED', name, flush=True)

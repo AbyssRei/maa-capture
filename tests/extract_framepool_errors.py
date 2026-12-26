@@ -2,11 +2,12 @@ from pathlib import Path
 import sys
 
 
-# This is a regression against the working source, not a historical comparison.
+# Exercise the helpers extracted from the working source.
 source, base_source, output = map(Path, sys.argv[1:])
 text = source.read_text(encoding='utf-8')
 base = base_source.read_text(encoding='utf-8')
 helpers = text[text.index('MaaWSError framepool_error('):text.index('\n}\n\nstruct FramePoolScreencap::Worker')]
+evidence = text[text.index('namespace detail {\nstruct FramePoolImageEvidence'):text.index('\nnamespace {')]
 
 
 def function(signature, source=text):
@@ -38,4 +39,6 @@ methods += [function(signature, base) for signature in (
     'std::optional<CaptureFrame> TargetScreencapBase::screencap()',
     'std::optional<CaptureFrame> TargetScreencapBase::sample_frame(',
 )]
-output.write_text('namespace current_probe {\n' + helpers + '\n'.join(methods) + '\n}\n', encoding='utf-8', newline='\n')
+output.write_text('namespace mws {\n' + evidence + '\n}\n'
+    'namespace current_probe {\nusing mws::detail::FramePoolImageEvidence;\n'
+    + helpers + '\n'.join(methods) + '\n}\n', encoding='utf-8', newline='\n')
