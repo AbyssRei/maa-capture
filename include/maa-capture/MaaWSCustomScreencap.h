@@ -43,8 +43,6 @@ MAA_WS_EXPORT void MaaWSMonitorSnapshotDestroy(MaaWSMonitorSnapshotHandle snapsh
 MAA_WS_EXPORT MaaWSBool MaaWSMonitorSnapshotGetCount(MaaWSMonitorSnapshotHandle snapshot, uint32_t* count, uint64_t* layout_token);
 MAA_WS_EXPORT MaaWSBool MaaWSMonitorSnapshotGetInfo(MaaWSMonitorSnapshotHandle snapshot, uint32_t index, MaaWSMonitorInfo* info);
 MAA_WS_EXPORT MaaWSManagerHandle MaaWSManagerCreate(const MaaWSCaptureOptions* options, MaaWSError* error);
-MAA_WS_EXPORT MaaWSManagerHandle MaaWSManagerCreateWithPolicy(const MaaWSCaptureOptions* options, const MaaWSCapturePolicy* policy, MaaWSError* error);
-MAA_WS_EXPORT MaaWSManagerHandle MaaWSManagerCreateAdvanced(const MaaWSCaptureOptions* options, const MaaWSAdvancedCapturePolicy* policy, MaaWSError* error);
 /* Handle survives Manager destruction. Request is concurrent-safe; destruction
  * of the same handle must not race a request. A request can mark only the first
  * active call it observes, never a later call. Returns false if that call ends

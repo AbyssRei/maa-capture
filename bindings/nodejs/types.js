@@ -31,25 +31,20 @@ scope: 'uint32',
 source_key: koffi.array('char', 512),
 socket_name: koffi.array('char', 256),
 });
+const MaaWSCapturePolicy = koffi.struct('MaaWSCapturePolicy', {
+flags: 'uint64',
+max_sample_age_ns: 'uint64',
+max_native_sample_age_ns: 'uint64',
+connect_timeout_ns: 'uint64',
+capture_timeout_ns: 'uint64',
+first_frame_timeout_ns: 'uint64',
+});
 const MaaWSCaptureOptions = koffi.struct('MaaWSCaptureOptions', {
 struct_size: 'uint32',
 reserved: 'uint32',
 target: MaaWSCaptureTarget,
 methods: 'uint64',
-});
-const MaaWSCapturePolicy = koffi.struct('MaaWSCapturePolicy', {
-struct_size: 'uint32',
-reserved: 'uint32',
-flags: 'uint64',
-});
-const MaaWSAdvancedCapturePolicy = koffi.struct('MaaWSAdvancedCapturePolicy', {
-struct_size: 'uint32',
-reserved: 'uint32',
-flags: 'uint64',
-max_sample_age_ns: 'uint64',
-connect_timeout_ns: 'uint64',
-capture_timeout_ns: 'uint64',
-first_frame_timeout_ns: 'uint64',
+policy: MaaWSCapturePolicy,
 });
 const MaaWSMethodBehavior = koffi.struct('MaaWSMethodBehavior', {
 struct_size: 'uint32',
@@ -67,6 +62,8 @@ session_id: 'uint64',
 native_sampled_at_ns: 'uint64',
 native_clock: 'uint32',
 reserved: 'uint32',
+protected_content_status: 'uint32',
+reserved2: 'uint32',
 });
 const MaaWSMonitorInfo = koffi.struct('MaaWSMonitorInfo', {
 struct_size: 'uint32',
@@ -151,4 +148,4 @@ commit: koffi.array('char', 48),
 platform: koffi.array('char', 16),
 architecture: koffi.array('char', 16),
 });
-module.exports = {MaaWSRect,MaaWSError,MaaWSCaptureTarget,MaaWSCaptureOptions,MaaWSCapturePolicy,MaaWSAdvancedCapturePolicy,MaaWSMethodBehavior,MaaWSFrameSampleInfo,MaaWSMonitorInfo,MaaWSFrameInfo,MaaWSImageView,MaaWSFrameInput,MaaWSMethodCapabilities,MaaWSRuntimeInfo};
+module.exports = {MaaWSRect,MaaWSError,MaaWSCaptureTarget,MaaWSCapturePolicy,MaaWSCaptureOptions,MaaWSMethodBehavior,MaaWSFrameSampleInfo,MaaWSMonitorInfo,MaaWSFrameInfo,MaaWSImageView,MaaWSFrameInput,MaaWSMethodCapabilities,MaaWSRuntimeInfo};

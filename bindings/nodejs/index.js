@@ -14,7 +14,7 @@ function load() {
     const lib = koffi.load(requested);
     try {
         const abi = lib.func('uint32 MaaWSGetAbiVersion(void)')();
-        if (abi !== 3) throw new Error('Expected ABI 3, got '+abi);
+        if (abi !== 4) throw new Error('Expected ABI 4, got '+abi);
         api = {
             features:lib.func('uint64 MaaWSGetApiFeatures(void)')(),
             create:lib.func('void *MaaWSManagerCreate(MaaWSCaptureOptions *, _Inout_ MaaWSError *)'),
@@ -29,8 +29,6 @@ function load() {
             register:lib.func('uint8 MaaWSManagerRegisterCustomUnit(void *, const char *, uint32, uint32, MwsCallbacks *, void *)'),
         };
         if(BigInt(api.features)&8n)api.sample=lib.func('uint8 MaaWSFrameGetSampleInfo(void *, _Inout_ MaaWSFrameSampleInfo *)');
-        if(BigInt(api.features)&16n)api.createPolicy=lib.func('void *MaaWSManagerCreateWithPolicy(MaaWSCaptureOptions *, MaaWSCapturePolicy *, _Inout_ MaaWSError *)');
-        if(BigInt(api.features)&32n)api.createAdvanced=lib.func('void *MaaWSManagerCreateAdvanced(MaaWSCaptureOptions *, MaaWSAdvancedCapturePolicy *, _Inout_ MaaWSError *)');
         if(BigInt(api.features)&64n)api.behavior=lib.func('uint8 MaaWSGetMethodBehavior(uint64, _Inout_ MaaWSMethodBehavior *, _Inout_ MaaWSError *)');
         if(BigInt(api.features)&128n){
             api.cancelHandle=lib.func('void *MaaWSManagerGetCancellationHandle(void *)');
@@ -63,7 +61,11 @@ function providerFrame(sourceKey,data,width,height,channels=4,step=width*channel
 class Manager {
     #callbackFailures=[];
     #retired=[];
-    constructor({target,methods=0n,framepoolCache=false,policy=null}) {
+    constructor(options) {
+        if(!options || typeof options!=='object' || Array.isArray(options) ||
+            Object.keys(options).some(k=>!['target','methods','policy'].includes(k)))
+            throw new TypeError('Expected capture options: target, methods, policy');
+        const {target,methods=0n,policy={}}=options;
         if(!target||![1,2,5].includes(target.type))throw new TypeError('Explicit target is required');
         const allowed=target.type===1?['type','source_key']:target.type===2?['type','platform','window_id','process_id']:['type','scope','source_key'];
         if(Object.keys(target).some(k=>!allowed.includes(k)))throw new TypeError('Conflicting or unknown target fields');
@@ -71,21 +73,17 @@ class Manager {
         const normalized=target.type===1?monitorTarget(target.source_key):target.type===2?windowTarget(target.window_id,target.process_id??0n):customTarget(target.source_key,target.scope??8);
         this.api=load();this.callbacks=[];this.target=normalized;
         const o=init(T.MaaWSCaptureOptions);o.target=Object.assign(init(T.MaaWSCaptureTarget),normalized);o.methods=uint(methods);
-        if(typeof framepoolCache!=='boolean')throw new TypeError('framepoolCache must be boolean');
+        const flags={framepoolCache:1n,dxgiCache:2n,strictBackground:4n,freshOnly:8n,diagnostics:16n,pipewireCache:32n};
+        const durations={maxSampleAgeNs:'max_sample_age_ns',maxNativeSampleAgeNs:'max_native_sample_age_ns',connectTimeoutNs:'connect_timeout_ns',captureTimeoutNs:'capture_timeout_ns',firstFrameTimeoutNs:'first_frame_timeout_ns'};
+        if(!policy||typeof policy!=='object'||Array.isArray(policy)||Object.keys(policy).some(k=>!Object.hasOwn(flags,k)&&!Object.hasOwn(durations,k)))throw new TypeError('Unknown capture policy field');
+        const native={flags:0n};
+        for(const [name,bit] of Object.entries(flags)){const value=policy[name]??false;if(typeof value!=='boolean')throw new TypeError(name+' must be boolean');if(value)native.flags|=bit;}
+        for(const [name,field] of Object.entries(durations))native[field]=uint(policy[name]??0n);
+        if(native.max_native_sample_age_ns!==0n && !(BigInt(this.api.features)&16384n))throw new Error('Native sample age policy is not available');
+        if((native.flags&32n) && !(BigInt(this.api.features)&4096n))throw new Error('PipeWire is temporarily unavailable');
+        o.policy=native;
         const e=init(T.MaaWSError);
-        if(policy!==null){
-            if(!this.api.createAdvanced)throw new Error('Native library does not support advanced capture policies');
-            const native=init(T.MaaWSAdvancedCapturePolicy);native.flags=framepoolCache?1n:0n;
-            const flags={framepoolCache:1n,dxgiCache:2n,strictBackground:4n,freshOnly:8n,diagnostics:16n};
-            const durations={maxSampleAgeNs:'max_sample_age_ns',connectTimeoutNs:'connect_timeout_ns',captureTimeoutNs:'capture_timeout_ns',firstFrameTimeoutNs:'first_frame_timeout_ns'};
-            if(typeof policy!=='object'||Array.isArray(policy)||Object.keys(policy).some(k=>!Object.hasOwn(flags,k)&&!Object.hasOwn(durations,k)))throw new TypeError('Unknown capture policy field');
-            for(const [name,bit] of Object.entries(flags)){const value=policy[name]??false;if(typeof value!=='boolean')throw new TypeError(name+' must be boolean');if(value)native.flags=BigInt(native.flags)|bit;}
-            for(const [name,field] of Object.entries(durations))native[field]=uint(policy[name]??0n);
-            this.handle=this.api.createAdvanced(o,native,e);
-        }else if(framepoolCache){
-            if(!this.api.createPolicy)throw new Error('Native library does not support FramePool caching');
-            const policy=init(T.MaaWSCapturePolicy);policy.flags=1n;this.handle=this.api.createPolicy(o,policy,e);
-        }else this.handle=this.api.create(o,e);
+        this.handle=this.api.create(o,e);
         if(!this.handle)throw new Error(e.message);
     }
     require(){if(!this.handle)throw new Error('Manager is closed');return this.handle;}
@@ -150,6 +148,7 @@ class Manager {
             const data=Buffer.from(koffi.decode(image.data,'uint8',Number(image.data_size)));
             const sample=init(T.MaaWSFrameSampleInfo);
             if(this.api.sample&&!this.api.sample(out[0],sample))throw new Error('Invalid sample metadata');
+            if(!(BigInt(this.api.features)&8192n)||![1,2].includes(sample.protected_content_status))sample.protected_content_status=0;
             return Object.freeze({image:Object.freeze({width:image.width,height:image.height,channels:image.channels,step:image.step,data}),source:Object.freeze(source),sample:Object.freeze(sample)});
         }finally{this.api.free(out[0]);}
     }

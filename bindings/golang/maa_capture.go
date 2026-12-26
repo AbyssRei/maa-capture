@@ -1,6 +1,6 @@
 //go:build windows && amd64
 
-// Package maa_capture provides the ABI 3 Windows x64 binding.
+// Package maa_capture provides the ABI 4 Windows x64 binding.
 package maa_capture
 
 import (
@@ -18,7 +18,7 @@ var libraryPath = "maa-capture.dll"
 var configMutex sync.RWMutex
 
 func SetLibPath(path string) { configMutex.Lock(); libraryPath = path; configMutex.Unlock() }
-func load() (map[string]*syscall.LazyProc, error) {
+func load() (map[string]*syscall.LazyProc, uint64, error) {
 	configMutex.RLock()
 	path := libraryPath
 	configMutex.RUnlock()
@@ -26,34 +26,34 @@ func load() (map[string]*syscall.LazyProc, error) {
 	procedures := map[string]*syscall.LazyProc{}
 	abi := library.NewProc("MaaWSGetAbiVersion")
 	if e := abi.Find(); e != nil {
-		return nil, fmt.Errorf("maa-capture binding native unknown: ABI query: %w", e)
+		return nil, 0, fmt.Errorf("maa-capture binding native unknown: ABI query: %w", e)
 	}
 	value, _, _ := abi.Call()
-	if value != 3 {
-		return nil, fmt.Errorf("expected ABI 3, got %d", value)
+	if value != 4 {
+		return nil, 0, fmt.Errorf("expected ABI 4, got %d", value)
 	}
 	for _, name := range []string{"MaaWSManagerCreate", "MaaWSManagerDestroy", "MaaWSManagerConnect", "MaaWSManagerScreencap", "MaaWSManagerRegisterCustomUnit", "MaaWSManagerGetLastError", "MaaWSManagerInactive", "MaaWSFrameGetImage", "MaaWSFrameGetInfo", "MaaWSFrameDestroy"} {
 		p := library.NewProc(name)
 		if e := p.Find(); e != nil {
-			return nil, e
+			return nil, 0, e
 		}
 		procedures[name] = p
 	}
 	featuresProc := library.NewProc("MaaWSGetApiFeatures")
 	if e := featuresProc.Find(); e != nil {
-		return nil, e
+		return nil, 0, e
 	}
 	features, _, _ := featuresProc.Call()
-	for name, bit := range map[string]uintptr{"MaaWSFrameGetSampleInfo": 8, "MaaWSManagerCreateWithPolicy": 16, "MaaWSManagerCreateAdvanced": 32, "MaaWSGetMethodBehavior": 64, "MaaWSManagerGetCancellationHandle": 128, "MaaWSCancelRequest": 128, "MaaWSCancelHandleDestroy": 128} {
+	for name, bit := range map[string]uintptr{"MaaWSFrameGetSampleInfo": 8, "MaaWSGetMethodBehavior": 64, "MaaWSManagerGetCancellationHandle": 128, "MaaWSCancelRequest": 128, "MaaWSCancelHandleDestroy": 128} {
 		if features&bit != 0 {
 			p := library.NewProc(name)
 			if e := p.Find(); e != nil {
-				return nil, e
+				return nil, 0, e
 			}
 			procedures[name] = p
 		}
 	}
-	return procedures, nil
+	return procedures, uint64(features), nil
 }
 
 //go:uintptrescapes
@@ -92,7 +92,7 @@ type CaptureFrame struct {
 	Width, Height, Channels uint32
 	Step                    uint64
 	Source                  MaaWSFrameInfo
-	Sample                  MaaWSFrameSampleInfo
+	Sample                  FrameSampleInfo
 }
 
 func ProviderFrame(key string, data []byte, width, height, channels uint32, step uint64, scope uint32) (CaptureFrame, error) {
@@ -140,16 +140,36 @@ func (e *RegistrationError) Error() string {
 	return fmt.Sprintf("provider registration failed (code=%d stage=%d method=%d native=%d domain=%s): %s", e.Native.Code, e.Native.Stage, e.Native.Method, e.Native.Native_code, strings.TrimRight(string(e.Native.Native_domain[:]), "\x00"), strings.TrimRight(string(e.Native.Message[:]), "\x00"))
 }
 
+// CapturePolicy is embedded by value in ABI 4 options. Durations are nanoseconds; zero disables a limit.
 type CapturePolicy struct {
-	Flags, MaxSampleAgeNs, ConnectTimeoutNs, CaptureTimeoutNs, FirstFrameTimeoutNs uint64
+	Flags, MaxSampleAgeNs, MaxNativeSampleAgeNs             uint64
+	ConnectTimeoutNs, CaptureTimeoutNs, FirstFrameTimeoutNs uint64
 }
 
+type CaptureOptions struct {
+	Target  MaaWSCaptureTarget
+	Methods uint64
+	Policy  CapturePolicy
+}
+
+type FrameSampleInfo = MaaWSFrameSampleInfo
+
 const (
-	PolicyFramePoolCache   uint64 = 1
-	PolicyDxgiCache        uint64 = 2
-	PolicyStrictBackground uint64 = 4
-	PolicyFreshOnly        uint64 = 8
-	PolicyDiagnostics      uint64 = 16
+	ProtectedContentUnknown uint32 = iota
+	ProtectedContentNotReportedMasked
+	ProtectedContentMasked
+)
+
+const (
+	PolicyFramePoolCache    uint64 = 1
+	PolicyDxgiCache         uint64 = 2
+	PolicyStrictBackground  uint64 = 4
+	PolicyFreshOnly         uint64 = 8
+	PolicyDiagnostics       uint64 = 16
+	PolicyPipeWireCache     uint64 = 32
+	FeaturePipeWireCache    uint64 = 1 << 12
+	FeatureProtectedContent uint64 = 1 << 13
+	FeatureNativeSampleAge  uint64 = 1 << 14
 )
 
 type Cancellation struct {
@@ -186,7 +206,7 @@ func (m *Manager) CancellationHandle() (*Cancellation, error) {
 	return &Cancellation{api: m.api, handle: h}, nil
 }
 func MethodBehavior(method uint64) (MaaWSMethodBehavior, error) {
-	api, e := load()
+	api, _, e := load()
 	b := MaaWSMethodBehavior{Struct_size: uint32(unsafe.Sizeof(MaaWSMethodBehavior{}))}
 	if e != nil {
 		return b, e
@@ -202,43 +222,38 @@ func MethodBehavior(method uint64) (MaaWSMethodBehavior, error) {
 	return b, nil
 }
 
-func NewManager(target MaaWSCaptureTarget, methods uint64) (*Manager, error) {
-	return NewManagerWithPolicy(target, methods, false)
+func validatePolicy(policy CapturePolicy, features uint64) error {
+	if policy.Flags&PolicyFramePoolCache != 0 && features&16 == 0 {
+		return errors.New("native library does not support FramePool caching")
+	}
+	if policy.Flags&PolicyPipeWireCache != 0 && features&FeaturePipeWireCache == 0 {
+		return errors.New("native library does not support PipeWire caching")
+	}
+	if policy.MaxNativeSampleAgeNs != 0 && features&FeatureNativeSampleAge == 0 {
+		return errors.New("native library does not support native sample age limits")
+	}
+	return nil
 }
-func NewManagerWithPolicy(target MaaWSCaptureTarget, methods uint64, framepoolCache bool) (*Manager, error) {
-	return newManager(target, methods, framepoolCache, nil)
-}
-func NewManagerAdvanced(target MaaWSCaptureTarget, methods uint64, policy CapturePolicy) (*Manager, error) {
-	return newManager(target, methods, false, &policy)
-}
-func newManager(target MaaWSCaptureTarget, methods uint64, framepoolCache bool, policy *CapturePolicy) (*Manager, error) {
-	api, err := load()
+
+// NewManager creates a manager from an immutable copy of options.
+func NewManager(options CaptureOptions) (*Manager, error) {
+	api, features, err := load()
 	if err != nil {
 		return nil, err
 	}
-	m := &Manager{api: api, scope: target.Scope}
-	options := MaaWSCaptureOptions{Struct_size: uint32(unsafe.Sizeof(MaaWSCaptureOptions{})), Target: target, Methods: methods}
-	e := MaaWSError{Struct_size: uint32(unsafe.Sizeof(MaaWSError{}))}
-	var h uintptr
-	if policy != nil {
-		if api["MaaWSManagerCreateAdvanced"] == nil {
-			return nil, errors.New("native library does not support advanced capture policies")
-		}
-		native := MaaWSAdvancedCapturePolicy{Struct_size: uint32(unsafe.Sizeof(MaaWSAdvancedCapturePolicy{})), Flags: policy.Flags, Max_sample_age_ns: policy.MaxSampleAgeNs, Connect_timeout_ns: policy.ConnectTimeoutNs, Capture_timeout_ns: policy.CaptureTimeoutNs, First_frame_timeout_ns: policy.FirstFrameTimeoutNs}
-		if framepoolCache {
-			native.Flags |= 1
-		}
-		h = m.call("MaaWSManagerCreateAdvanced", uintptr(unsafe.Pointer(&options)), uintptr(unsafe.Pointer(&native)), uintptr(unsafe.Pointer(&e)))
-	} else if framepoolCache {
-		if api["MaaWSManagerCreateWithPolicy"] == nil {
-			return nil, errors.New("native library does not support FramePool caching")
-		}
-		policy := MaaWSCapturePolicy{Struct_size: uint32(unsafe.Sizeof(MaaWSCapturePolicy{})), Flags: 1}
-		h = m.call("MaaWSManagerCreateWithPolicy", uintptr(unsafe.Pointer(&options)), uintptr(unsafe.Pointer(&policy)), uintptr(unsafe.Pointer(&e)))
-	} else {
-		h = m.call("MaaWSManagerCreate", uintptr(unsafe.Pointer(&options)), uintptr(unsafe.Pointer(&e)))
+	if err := validatePolicy(options.Policy, features); err != nil {
+		return nil, err
 	}
-	runtime.KeepAlive(options)
+	m := &Manager{api: api, scope: options.Target.Scope}
+	p := options.Policy
+	native := MaaWSCaptureOptions{
+		Struct_size: uint32(unsafe.Sizeof(MaaWSCaptureOptions{})), Target: options.Target, Methods: options.Methods,
+		Policy: MaaWSCapturePolicy{Flags: p.Flags, Max_sample_age_ns: p.MaxSampleAgeNs, Max_native_sample_age_ns: p.MaxNativeSampleAgeNs,
+			Connect_timeout_ns: p.ConnectTimeoutNs, Capture_timeout_ns: p.CaptureTimeoutNs, First_frame_timeout_ns: p.FirstFrameTimeoutNs},
+	}
+	e := MaaWSError{Struct_size: uint32(unsafe.Sizeof(MaaWSError{}))}
+	h := m.call("MaaWSManagerCreate", uintptr(unsafe.Pointer(&native)), uintptr(unsafe.Pointer(&e)))
+	runtime.KeepAlive(native)
 	if h == 0 {
 		return nil, fmt.Errorf("create: %s", strings.TrimRight(string(e.Message[:]), "\x00"))
 	}
@@ -278,9 +293,12 @@ func (m *Manager) Screencap() (*CaptureFrame, error) {
 		return nil, errors.New("frame exceeds Go address space")
 	}
 	pixels := append([]byte(nil), unsafe.Slice((*byte)(unsafe.Pointer(i.Data)), int(i.Data_size))...)
-	sample := MaaWSFrameSampleInfo{Struct_size: uint32(unsafe.Sizeof(MaaWSFrameSampleInfo{}))}
+	sample := FrameSampleInfo{Struct_size: uint32(unsafe.Sizeof(FrameSampleInfo{}))}
 	if m.api["MaaWSFrameGetSampleInfo"] != nil && m.call("MaaWSFrameGetSampleInfo", f, uintptr(unsafe.Pointer(&sample)))&0xff == 0 {
 		return nil, errors.New("invalid sample metadata")
+	}
+	if sample.Protected_content_status > ProtectedContentMasked {
+		sample.Protected_content_status = ProtectedContentUnknown
 	}
 	return &CaptureFrame{pixels, i.Width, i.Height, i.Channels, i.Step, info, sample}, nil
 }

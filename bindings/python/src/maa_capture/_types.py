@@ -2,12 +2,15 @@
 from __future__ import annotations
 import ctypes as C
 from dataclasses import dataclass, field, make_dataclass
+from enum import IntEnum
 from . import _ffi as F
+
+_ABI_ONLY_FIELDS = ("struct_size", "reserved", "reserved2")
 
 def _value_type(name, native):
     fields = []
     for key, kind in native._fields_:
-        if key in ("struct_size", "reserved"):
+        if key in _ABI_ONLY_FIELDS:
             continue
         if kind is F.MaaWSRect:
             fields.append((key, Rect, field(default_factory=Rect)))
@@ -27,6 +30,11 @@ MonitorInfo = _value_type("MonitorInfo", F.MaaWSMonitorInfo)
 SourceInfo = _value_type("SourceInfo", F.MaaWSFrameInfo)
 MethodCapabilities = _value_type("MethodCapabilities", F.MaaWSMethodCapabilities)
 RuntimeInfo = _value_type("RuntimeInfo", F.MaaWSRuntimeInfo)
+class ProtectedContentStatus(IntEnum):
+    UNKNOWN = 0
+    NOT_REPORTED_MASKED = 1
+    MASKED = 2
+
 FrameSampleInfo = _value_type("FrameSampleInfo", F.MaaWSFrameSampleInfo)
 MethodBehavior = _value_type("MethodBehavior", F.MaaWSMethodBehavior)
 
@@ -34,36 +42,41 @@ MethodBehavior = _value_type("MethodBehavior", F.MaaWSMethodBehavior)
 class CapturePolicy:
     framepool_cache: bool = False
     dxgi_cache: bool = False
+    pipewire_cache: bool = False
     strict_background: bool = False
     fresh_only: bool = False
     diagnostics: bool = False
     max_sample_age_ns: int = 0
+    max_native_sample_age_ns: int = 0
     connect_timeout_ns: int = 0
     capture_timeout_ns: int = 0
     first_frame_timeout_ns: int = 0
 
-def advanced_policy_native(policy, framepool_cache=False):
+def policy_native(policy):
     if not isinstance(policy,CapturePolicy):
         raise TypeError("policy must be CapturePolicy")
-    out = F.MaaWSAdvancedCapturePolicy()
-    out.struct_size = C.sizeof(out)
-    out.flags = int(framepool_cache)
-    for name,bit in (("framepool_cache",1),("dxgi_cache",2),("strict_background",4),("fresh_only",8),("diagnostics",16)):
+    out = F.MaaWSCapturePolicy()
+    for name,bit in (("framepool_cache",1),("dxgi_cache",2),("strict_background",4),("fresh_only",8),("diagnostics",16),("pipewire_cache",32)):
         value = getattr(policy,name)
         if not isinstance(value,bool):
             raise TypeError(f"{name} must be a bool")
         if value: out.flags |= bit
-    for name in ("max_sample_age_ns","connect_timeout_ns","capture_timeout_ns","first_frame_timeout_ns"):
+    for name in ("max_sample_age_ns","max_native_sample_age_ns","connect_timeout_ns","capture_timeout_ns","first_frame_timeout_ns"):
         setattr(out,name,integer(getattr(policy,name)))
     return out
 
 def from_native(value, public):
     data = {}
     for key, kind in value._fields_:
-        if key in ("struct_size", "reserved"):
+        if key in _ABI_ONLY_FIELDS:
             continue
         item = getattr(value, key)
         data[key] = from_native(item, Rect) if kind is F.MaaWSRect else from_native(item, MonitorInfo) if kind is F.MaaWSMonitorInfo else item.decode("utf-8", "strict") if issubclass(kind, C.Array) else item
+    if public is FrameSampleInfo and "protected_content_status" in data:
+        try:
+            data["protected_content_status"] = ProtectedContentStatus(data["protected_content_status"])
+        except ValueError:
+            data["protected_content_status"] = ProtectedContentStatus.UNKNOWN
     return public(**data)
 
 def to_native(value, native):
@@ -71,7 +84,7 @@ def to_native(value, native):
     if hasattr(out, "struct_size"):
         out.struct_size = C.sizeof(native)
     for key, kind in native._fields_:
-        if key in ("struct_size", "reserved"):
+        if key in _ABI_ONLY_FIELDS:
             continue
         item = getattr(value, key)
         if kind is F.MaaWSRect:
@@ -132,6 +145,13 @@ class CustomTarget:
 
 CaptureTarget = MonitorTarget | WindowTarget | PipeWireTarget | WlrTarget | CustomTarget
 
+@dataclass(frozen=True, slots=True, kw_only=True)
+class CaptureOptions:
+    target: CaptureTarget
+    methods: int = 0
+    policy: CapturePolicy = field(default_factory=CapturePolicy)
+
+
 def target_native(target):
     out = F.MaaWSCaptureTarget()
     out.struct_size = C.sizeof(out)
@@ -148,10 +168,7 @@ def target_native(target):
         if not out.window_id or out.platform not in (1, 2):
             raise ValueError("Window requires a nonzero ID and Windows(1)/macOS(2) platform")
     elif isinstance(target, PipeWireTarget):
-        out.type, out.platform = 3, 4
-        out.pipewire_fd = integer(target.fd, 32, True)
-        out.node_id = integer(target.node_id, 32)
-        out.scope = integer(target.scope, 32)
+        raise RuntimeError("PipeWire is temporarily unavailable")
     elif isinstance(target, WlrTarget):
         out.type, out.platform = 4, 4
         out.socket_name = text(target.socket_name, 256)

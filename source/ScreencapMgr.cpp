@@ -60,9 +60,9 @@ ScreencapMgr::ScreencapMgr(CaptureOptions options) : options_(std::move(options)
 ScreencapMgr::~ScreencapMgr() { try { inactive(); } catch (...) {} }
 std::shared_ptr<CaptureOperation> ScreencapMgr::begin_operation(uint32_t stage) {
     auto operation = std::make_shared<CaptureOperation>();
-    operation->stage = stage; operation->policy_flags = options_.policy_flags; operation->max_sample_age_ns = options_.max_sample_age_ns;
-    operation->limit(stage == MAA_WS_STAGE_CONNECT ? options_.connect_timeout_ns : options_.capture_timeout_ns);
-    if (stage == MAA_WS_STAGE_CONNECT) operation->limit(options_.first_frame_timeout_ns);
+    operation->stage = stage; operation->policy_flags = options_.policy.flags; operation->max_sample_age_ns = options_.policy.max_sample_age_ns;
+    operation->limit(stage == MAA_WS_STAGE_CONNECT ? options_.policy.connect_timeout_ns : options_.policy.capture_timeout_ns);
+    if (stage == MAA_WS_STAGE_CONNECT) operation->limit(options_.policy.first_frame_timeout_ns);
     operation->cancellation = cancellation_; operation_epoch_ += 2;
     if (!operation_epoch_) operation_epoch_ = 2;
     operation->epoch = operation_epoch_; cancellation_->state_.store(operation_epoch_);
@@ -156,10 +156,10 @@ void ScreencapMgr::build_builtin_units() {
     const auto& t = options_.target;
     const auto add = [&](uint64_t flag, auto create) {
         if (!(enabled & flag) || units_.contains(method_name(flag))) return;
-        if (options_.policy_flags & MAA_WS_POLICY_STRICT_BACKGROUND) {
+        if (options_.policy.flags & MAA_WS_POLICY_STRICT_BACKGROUND) {
             MaaWSMethodBehavior behavior {}; MaaWSError error {}; method_behavior(flag,behavior,error);
             if (!(behavior.flags & MAA_WS_BEHAVIOR_NO_ACTIVATE)) {
-                if (options_.policy_flags & MAA_WS_POLICY_DIAGNOSTICS) LogDebug << "event=candidate_rejected method=" << flag << " reason=may_activate";
+                if (options_.policy.flags & MAA_WS_POLICY_DIAGNOSTICS) LogDebug << "event=candidate_rejected method=" << flag << " reason=may_activate";
                 return;
             }
         }
@@ -167,9 +167,9 @@ void ScreencapMgr::build_builtin_units() {
     };
 #if defined(_WIN32)
     add(Method_GDI, [&] { return std::make_shared<GdiScreencap>(t); });
-    add(Method_FramePool, [&] { return std::make_shared<FramePoolWithPseudoMinimizeScreencap>(t, bool(options_.policy_flags & MAA_WS_POLICY_FRAMEPOOL_CACHE)); });
-    add(Method_DXGI_DesktopDup, [&] { return std::make_shared<DesktopDupScreencap>(t,Method_DXGI_DesktopDup,bool(options_.policy_flags & MAA_WS_POLICY_DXGI_CACHE)); });
-    add(Method_DXGI_DesktopDup_Window, [&] { return std::make_shared<DesktopDupWindowScreencap>(t,bool(options_.policy_flags & MAA_WS_POLICY_DXGI_CACHE)); });
+    add(Method_FramePool, [&] { return std::make_shared<FramePoolWithPseudoMinimizeScreencap>(t, bool(options_.policy.flags & MAA_WS_POLICY_FRAMEPOOL_CACHE)); });
+    add(Method_DXGI_DesktopDup, [&] { return std::make_shared<DesktopDupScreencap>(t,Method_DXGI_DesktopDup,bool(options_.policy.flags & MAA_WS_POLICY_DXGI_CACHE)); });
+    add(Method_DXGI_DesktopDup_Window, [&] { return std::make_shared<DesktopDupWindowScreencap>(t,bool(options_.policy.flags & MAA_WS_POLICY_DXGI_CACHE)); });
     add(Method_PrintWindow, [&] { return std::make_shared<PrintWindowWithPseudoMinimizeScreencap>(t); });
     add(Method_ScreenDC, [&] { return std::make_shared<ScreenDCScreencap>(t); });
 #elif defined(__APPLE__)
@@ -240,7 +240,7 @@ bool ScreencapMgr::connect() {
         CandidateAttempt attempt {*this, unit, *operation};
         auto start = std::chrono::steady_clock::now();
         const auto sample = [&]() -> std::optional<CaptureFrame> {
-            unit->enable_diagnostics(bool(options_.policy_flags & MAA_WS_POLICY_DIAGNOSTICS));
+            unit->enable_diagnostics(bool(options_.policy.flags & MAA_WS_POLICY_DIAGNOSTICS));
             start = std::chrono::steady_clock::now();
             if (!operation->check(error_)) return {};
             attempt.binding_attempted = true; // A throwing hook may have partially bound the operation.
@@ -356,7 +356,7 @@ std::optional<CaptureFrame> ScreencapMgr::screencap() {
     if (!frame) return {};
     frame->source.frame_id = ++next_frame_;
     frame->sample.delivered_at_ns = capture_clock_ns();
-    if ((options_.policy_flags & MAA_WS_POLICY_DIAGNOSTICS) && (next_frame_ <= 4 || !(next_frame_ & (next_frame_ - 1))))
+    if ((options_.policy.flags & MAA_WS_POLICY_DIAGNOSTICS) && (next_frame_ <= 4 || !(next_frame_ & (next_frame_ - 1))))
         LogDebug << "event=frame_delivered method=" << frame->source.method << " elapsed_ns=" << capture_clock_ns()-operation->started_ns
             << " sample=" << frame->sample.sample_id << " flags=" << frame->sample.flags << " delivery=" << next_frame_;
     return frame;

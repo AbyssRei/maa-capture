@@ -47,8 +47,8 @@ struct CaptureTarget : MaaWSCaptureTarget {
 };
 struct CaptureOptions {
     CaptureTarget target;
-    uint64_t methods = 0, policy_flags = 0, max_sample_age_ns = 0;
-    uint64_t connect_timeout_ns = 0, capture_timeout_ns = 0, first_frame_timeout_ns = 0;
+    uint64_t methods = 0;
+    MaaWSCapturePolicy policy {};
 };
 struct CaptureFrame {
     Image image;

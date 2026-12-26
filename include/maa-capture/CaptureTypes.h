@@ -2,7 +2,7 @@
 #include <stdint.h>
 /* Fixed-width fields and NUL-terminated UTF-8 arrays. Capacities include
  * NUL. Initialize struct_size to sizeof(struct); reserved fields must be zero. */
-#define MAA_WS_ABI_VERSION 3u
+#define MAA_WS_ABI_VERSION 4u
 #define MAA_WS_KEY_CAPACITY 512
 #define MAA_WS_METHOD_NONE 0ULL
 #define MAA_WS_METHOD_AUTO 0ULL
@@ -76,18 +76,21 @@
 #define MAA_WS_FEATURE_STRICT_SOURCE 4ULL
 #define MAA_WS_FEATURE_SAMPLE_INFO 8ULL
 #define MAA_WS_FEATURE_FRAMEPOOL_CACHE 16ULL
-#define MAA_WS_FEATURE_ADVANCED_POLICY 32ULL
 #define MAA_WS_FEATURE_METHOD_BEHAVIOR 64ULL
 #define MAA_WS_FEATURE_CANCELLATION 128ULL
 #define MAA_WS_FEATURE_DXGI_CACHE 256ULL
 #define MAA_WS_FEATURE_STRICT_BACKGROUND 512ULL
 #define MAA_WS_FEATURE_FRAME_FRESHNESS 1024ULL
 #define MAA_WS_FEATURE_DEADLINES 2048ULL
+#define MAA_WS_FEATURE_PIPEWIRE_CACHE 4096ULL
+#define MAA_WS_FEATURE_PROTECTED_CONTENT 8192ULL
+#define MAA_WS_FEATURE_NATIVE_SAMPLE_AGE 16384ULL
 #define MAA_WS_POLICY_FRAMEPOOL_CACHE 1ULL
 #define MAA_WS_POLICY_DXGI_CACHE 2ULL
 #define MAA_WS_POLICY_STRICT_BACKGROUND 4ULL
 #define MAA_WS_POLICY_FRESH_ONLY 8ULL
 #define MAA_WS_POLICY_DIAGNOSTICS 16ULL
+#define MAA_WS_POLICY_PIPEWIRE_CACHE 32ULL
 #define MAA_WS_BEHAVIOR_NO_ACTIVATE 1ULL
 #define MAA_WS_BEHAVIOR_MAY_ACTIVATE 2ULL
 #define MAA_WS_BEHAVIOR_PSEUDO_MINIMIZE 4ULL
@@ -100,6 +103,10 @@
 #define MAA_WS_SAMPLE_CONNECT_PENDING 4u
 #define MAA_WS_NATIVE_CLOCK_UNKNOWN 0u
 #define MAA_WS_NATIVE_CLOCK_WINDOWS_QPC 1u
+/* Reports refer to the whole duplicated output, not a particular ROI. */
+#define MAA_WS_PROTECTED_CONTENT_UNKNOWN 0u
+#define MAA_WS_PROTECTED_CONTENT_NOT_REPORTED_MASKED 1u
+#define MAA_WS_PROTECTED_CONTENT_MASKED 2u
 typedef uint8_t MaaWSBool;
 typedef uint64_t MaaWSMethod;
 typedef struct MaaWSRect_ { double x, y, width, height; } MaaWSRect;
@@ -116,22 +123,18 @@ typedef struct MaaWSCaptureTarget_ {
     uint32_t node_id, output_index, scope;
     char source_key[MAA_WS_KEY_CAPACITY], socket_name[256];
 } MaaWSCaptureTarget;
+/* Embedded by value. Durations are monotonic nanoseconds; zero disables a limit.
+ * Native age requires MAA_WS_FEATURE_NATIVE_SAMPLE_AGE; never substitute library time. */
+typedef struct MaaWSCapturePolicy_ {
+    uint64_t flags, max_sample_age_ns, max_native_sample_age_ns;
+    uint64_t connect_timeout_ns, capture_timeout_ns, first_frame_timeout_ns;
+} MaaWSCapturePolicy;
 typedef struct MaaWSCaptureOptions_ {
     uint32_t struct_size, reserved;
     MaaWSCaptureTarget target;
     uint64_t methods; /* zero = automatic selection within target scope */
+    MaaWSCapturePolicy policy;
 } MaaWSCaptureOptions;
-/* Independent policy; its layout and the original creation entry are unchanged. */
-typedef struct MaaWSCapturePolicy_ {
-    uint32_t struct_size, reserved;
-    uint64_t flags;
-} MaaWSCapturePolicy;
-/* Durations are monotonic nanoseconds; zero disables a limit. This independent
- * structure does not change MaaWSCapturePolicy or the old creation entries. */
-typedef struct MaaWSAdvancedCapturePolicy_ {
-    uint32_t struct_size, reserved;
-    uint64_t flags, max_sample_age_ns, connect_timeout_ns, capture_timeout_ns, first_frame_timeout_ns;
-} MaaWSAdvancedCapturePolicy;
 typedef struct MaaWSMethodBehavior_ {
     uint32_t struct_size, reserved;
     uint64_t method, flags;
@@ -143,6 +146,7 @@ typedef struct MaaWSFrameSampleInfo_ {
      * native timestamp. Do not compare this value with the library clock. */
     uint64_t native_sampled_at_ns;
     uint32_t native_clock, reserved;
+    uint32_t protected_content_status, reserved2;
 } MaaWSFrameSampleInfo;
 typedef struct MaaWSMonitorInfo_ {
     uint32_t struct_size, index, identity_scope, primary;

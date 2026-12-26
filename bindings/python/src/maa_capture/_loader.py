@@ -1,4 +1,4 @@
-"""Load a matching ABI 3 library before configuring any changed prototypes."""
+"""Load a matching ABI 4 library before configuring any changed prototypes."""
 from __future__ import annotations
 import ctypes
 import os
@@ -27,8 +27,8 @@ def _validate(lib, path):
         abi = lib.MaaWSGetAbiVersion
         abi.argtypes,abi.restype = [],ctypes.c_uint32
         generation = abi()
-        if generation != 3:
-            raise RuntimeError(f"expected ABI 3, got {generation}")
+        if generation != 4:
+            raise RuntimeError(f"expected ABI 4, got {generation}")
         from . import _ffi as F
         query = lib.MaaWSGetRuntimeInfo
         query.argtypes,query.restype = [ctypes.POINTER(F.MaaWSRuntimeInfo)],ctypes.c_uint8
@@ -36,7 +36,7 @@ def _validate(lib, path):
         info.struct_size = ctypes.sizeof(info)
         if lib.MaaWSGetRuntimeInfo(ctypes.byref(info)):
             native = info.version.decode()
-            if info.abi_version != 3:
+            if info.abi_version != 4:
                 raise RuntimeError("runtime ABI disagrees with query")
         else:
             raise RuntimeError("native runtime query failed")
@@ -54,10 +54,15 @@ def load():
     if not supported and not (_override or os.environ.get("MAA_WS_LIB")):
         raise RuntimeError(f"No bundled native library for {sys.platform}/{machine}; specify a matching build via set_lib_path")
     explicit = _override or os.environ.get("MAA_WS_LIB")
-    candidates = [explicit] if explicit else [os.path.join(os.path.dirname(__file__),"_native",_BUNDLED_DIR,_LIB_NAME),_LIB_NAME]
+    versioned = {"linux": "libmaa-capture.so.4", "darwin": "libmaa-capture.4.dylib"}.get(sys.platform)
+    names = [versioned, _LIB_NAME] if versioned else [_LIB_NAME]
+    if explicit:
+        candidates = [os.path.join(explicit, name) for name in names] if os.path.isdir(explicit) else [explicit]
+    else:
+        bundled = os.path.join(os.path.dirname(__file__), "_native", _BUNDLED_DIR, _LIB_NAME)
+        candidates = [bundled, *names]
     failures = []
-    for candidate in candidates:
-        path = os.path.join(candidate,_LIB_NAME) if os.path.isdir(candidate) else candidate
+    for path in candidates:
         try:
             lib = ctypes.CDLL(path)
         except OSError as error:
