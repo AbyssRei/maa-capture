@@ -24,6 +24,7 @@
 #include <memory>
 #include <limits>
 #include <stdexcept>
+#include <utility>
 
 #include "Common.h"
 
@@ -169,8 +170,19 @@ public:
     // 深拷贝语义与 cv::Mat 拷贝构造一致（共享底层缓冲）
     Image(const Image&) = default;
     Image& operator=(const Image&) = default;
-    Image(Image&&) noexcept = default;
-    Image& operator=(Image&&) noexcept = default;
+    Image(Image&& other) noexcept { *this = std::move(other); }
+    Image& operator=(Image&& other) noexcept
+    {
+        if (this != &other) {
+            rows = std::exchange(other.rows, 0);
+            cols = std::exchange(other.cols, 0);
+            step = std::exchange(other.step, 0);
+            data = std::exchange(other.data, nullptr);
+            buffer_ = std::move(other.buffer_);
+            channels_ = std::exchange(other.channels_, 0);
+        }
+        return *this;
+    }
 
     // 分配新图像（对应 cv::Mat(rows, cols, type)），像素未初始化
     Image(int rows_, int cols_, int channels)
@@ -198,25 +210,30 @@ public:
         data = buffer_->base;
     }
 
-    // 包装外部数据（对应 cv::Mat(rows, cols, type, data, step)），不拥有内存
+    // The caller keeps borrowed storage alive through every view. The legacy
+    // overload assumes only the span needed by the declared image is readable.
     static Image wrap(int rows_, int cols_, int channels, void* external, std::size_t external_step)
     {
+        return wrap_borrowed(rows_, cols_, channels, external, external_step, std::numeric_limits<std::size_t>::max());
+    }
+
+    // Capacity-aware wrapping does not acquire ownership or include last-row padding.
+    static Image wrap_borrowed(int rows_, int cols_, int channels, void* external, std::size_t external_step,
+                               std::size_t capacity)
+    {
+        if (!external || cols_ <= 0 || channels <= 0 ||
+            static_cast<std::size_t>(cols_) > std::numeric_limits<std::size_t>::max() / static_cast<std::size_t>(channels)) return {};
+        const auto pitch = external_step ? external_step : static_cast<std::size_t>(cols_) * channels;
+        const auto bytes = image_span(rows_, cols_, channels, pitch);
+        if (!bytes || bytes > capacity) return {};
         Image img;
-        if (!external || rows_ <= 0 || cols_ <= 0 || channels <= 0) {
-            return img;
-        }
         img.rows = rows_;
         img.cols = cols_;
         img.channels_ = channels;
-        img.step = external_step > 0 ? external_step : static_cast<std::size_t>(cols_) * channels;
-        if (static_cast<std::size_t>(cols_) > std::numeric_limits<std::size_t>::max() / static_cast<std::size_t>(channels)
-            || img.step < static_cast<std::size_t>(cols_) * channels
-            || img.step > std::numeric_limits<std::size_t>::max() / static_cast<std::size_t>(rows_))
-            return Image();
+        img.step = pitch;
         auto buffer = std::make_shared<Buffer>();
         buffer->base = static_cast<std::uint8_t*>(external);
-        buffer->size = img.step * static_cast<std::size_t>(rows_);
-        buffer->owned = nullptr; // 外部内存，不释放
+        buffer->size = bytes;
         img.buffer_ = std::move(buffer);
         img.data = img.buffer_->base;
         return img;
@@ -227,10 +244,17 @@ public:
         return channels_;
     }
 
-    bool empty() const
+    std::size_t readable_span() const
     {
-        return !data || rows == 0 || cols == 0;
+        if (!buffer_ || !data) return 0;
+        const auto bytes = image_span(rows, cols, channels_, step);
+        const auto address = reinterpret_cast<std::uintptr_t>(data);
+        const auto base = reinterpret_cast<std::uintptr_t>(buffer_->base);
+        if (address < base || address - base > buffer_->size || bytes > buffer_->size - (address - base)) return 0;
+        return bytes;
     }
+
+    bool empty() const { return readable_span() == 0; }
 
     // 总元素数（rows*cols），对应 OpenCV Mat::total()
     std::size_t total() const
@@ -274,7 +298,8 @@ public:
     // 逐像素设置（对应 Mat::setTo(Scalar)）
     void set_to(const Scalar& value)
     {
-        if (empty()) {
+        // Scalar holds four values; it cannot fill a wider pixel.
+        if (empty() || channels_ > 4) {
             return;
         }
         const std::size_t pixels_per_row = static_cast<std::size_t>(cols) * channels_;
@@ -289,43 +314,53 @@ public:
     // 把本图像（区域）拷贝到 dst（尺寸相同；对应 Mat::copyTo 的 ROI 用法）
     void copy_to(Image& dst) const
     {
-        if (empty() || dst.empty()) {
-            return;
-        }
+        if (empty() || dst.empty() || channels_ != dst.channels_) return;
+        if (data == dst.data && step == dst.step) return;
+        // Compare the readable spans, including intervening stride padding.
+        // Distinct wrappers can borrow overlapping parts of the same storage.
         const int h = std::min(rows, dst.rows);
-        const int w = std::min(cols, dst.cols);
-        for (int y = 0; y < h; ++y) {
-            const std::uint8_t* s = data + static_cast<std::size_t>(y) * step;
-            std::uint8_t* d = dst.data + static_cast<std::size_t>(y) * dst.step;
-            std::memcpy(d, s, static_cast<std::size_t>(w) * channels_);
+        const auto width = static_cast<std::size_t>(std::min(cols, dst.cols)) * channels_;
+        const auto src_bytes = static_cast<std::size_t>(h - 1) * step + width;
+        const auto dst_bytes = static_cast<std::size_t>(h - 1) * dst.step + width;
+        const auto src_address = reinterpret_cast<std::uintptr_t>(data);
+        const auto dst_address = reinterpret_cast<std::uintptr_t>(dst.data);
+        if (src_address <= dst_address ? dst_address - src_address < src_bytes : src_address - dst_address < dst_bytes) {
+            auto snapshot = clone();
+            copy_pixels(snapshot, dst);
+        } else {
+            copy_pixels(*this, dst);
         }
     }
 
     // ---- 迭代器/元素访问（对应 Mat::begin<T>()/end<T>()/at<T>()）----
+    // 指针迭代只对「连续存储且像素恰好是一个 T」的图像有效；
+    // 带 stride 的 ROI 或 T 与通道数不符时返回 nullptr。
 
     template <typename T>
     T* begin()
     {
-        return reinterpret_cast<T*>(data);
+        return continuous<T>() ? reinterpret_cast<T*>(data) : nullptr;
     }
 
     template <typename T>
     T* end()
     {
         // 与 OpenCV 一致：datastart + total()
-        return reinterpret_cast<T*>(data) + total();
+        T* first = begin<T>();
+        return first ? first + total() : nullptr;
     }
 
     template <typename T>
     const T* begin() const
     {
-        return reinterpret_cast<const T*>(data);
+        return continuous<T>() ? reinterpret_cast<const T*>(data) : nullptr;
     }
 
     template <typename T>
     const T* end() const
     {
-        return reinterpret_cast<const T*>(data) + total();
+        const T* first = begin<T>();
+        return first ? first + total() : nullptr;
     }
 
     template <typename T>
@@ -341,6 +376,22 @@ public:
     }
 
 private:
+    static std::size_t image_span(int height, int width, int channels, std::size_t pitch)
+    {
+        constexpr auto max = std::numeric_limits<std::size_t>::max();
+        if (height <= 0 || width <= 0 || channels <= 0 || static_cast<std::size_t>(width) > max / channels) return 0;
+        const auto row = static_cast<std::size_t>(width) * channels;
+        if (pitch < row || static_cast<std::size_t>(height - 1) > (max - row) / pitch) return 0;
+        return static_cast<std::size_t>(height - 1) * pitch + row;
+    }
+
+    template <typename T>
+    bool continuous() const
+    {
+        return !empty() && static_cast<std::size_t>(channels_) == sizeof(T)
+            && step == static_cast<std::size_t>(cols) * static_cast<std::size_t>(channels_);
+    }
+
     struct Buffer
     {
         std::shared_ptr<std::uint8_t[]> owned; // 非空 = 自有内存
@@ -377,16 +428,17 @@ inline void cvt_bgra_to_bgr(const Image& src, Image& dst)
         dst = Image();
         return;
     }
-    dst = Image(src.rows, src.cols, 3);
+    Image converted(src.rows, src.cols, 3);
     for (int y = 0; y < src.rows; ++y) {
         const Pixel4* s = reinterpret_cast<const Pixel4*>(src.data + static_cast<std::size_t>(y) * src.step);
-        Pixel3* d = reinterpret_cast<Pixel3*>(dst.data + static_cast<std::size_t>(y) * dst.step);
+        Pixel3* d = reinterpret_cast<Pixel3*>(converted.data + static_cast<std::size_t>(y) * converted.step);
         for (int x = 0; x < src.cols; ++x) {
             d[x].b = s[x].b;
             d[x].g = s[x].g;
             d[x].r = s[x].r;
         }
     }
+    dst = std::move(converted);
 }
 
 inline void cvt_bgr_to_bgra(const Image& src, Image& dst)
@@ -395,10 +447,10 @@ inline void cvt_bgr_to_bgra(const Image& src, Image& dst)
         dst = Image();
         return;
     }
-    dst = Image(src.rows, src.cols, 4);
+    Image converted(src.rows, src.cols, 4);
     for (int y = 0; y < src.rows; ++y) {
         const Pixel3* s = reinterpret_cast<const Pixel3*>(src.data + static_cast<std::size_t>(y) * src.step);
-        Pixel4* d = reinterpret_cast<Pixel4*>(dst.data + static_cast<std::size_t>(y) * dst.step);
+        Pixel4* d = reinterpret_cast<Pixel4*>(converted.data + static_cast<std::size_t>(y) * converted.step);
         for (int x = 0; x < src.cols; ++x) {
             d[x].b = s[x].b;
             d[x].g = s[x].g;
@@ -406,6 +458,7 @@ inline void cvt_bgr_to_bgra(const Image& src, Image& dst)
             d[x].a = 255; // 与 OpenCV BGR->BGRA 一致
         }
     }
+    dst = std::move(converted);
 }
 
 // 便捷：直接返回新图像（对应原 bgra_to_bgr 用法）
@@ -430,16 +483,17 @@ inline void cvt_rgba_to_bgr(const Image& src, Image& dst)
         dst = Image();
         return;
     }
-    dst = Image(src.rows, src.cols, 3);
+    Image converted(src.rows, src.cols, 3);
     for (int y = 0; y < src.rows; ++y) {
         const Pixel4* s = reinterpret_cast<const Pixel4*>(src.data + static_cast<std::size_t>(y) * src.step);
-        Pixel3* d = reinterpret_cast<Pixel3*>(dst.data + static_cast<std::size_t>(y) * dst.step);
+        Pixel3* d = reinterpret_cast<Pixel3*>(converted.data + static_cast<std::size_t>(y) * converted.step);
         for (int x = 0; x < src.cols; ++x) {
             d[x].b = s[x].r;
             d[x].g = s[x].g;
             d[x].r = s[x].b;
         }
     }
+    dst = std::move(converted);
 }
 
 inline void cvt_rgb_to_bgr(const Image& src, Image& dst)
@@ -448,16 +502,17 @@ inline void cvt_rgb_to_bgr(const Image& src, Image& dst)
         dst = Image();
         return;
     }
-    dst = Image(src.rows, src.cols, 3);
+    Image converted(src.rows, src.cols, 3);
     for (int y = 0; y < src.rows; ++y) {
         const Pixel3* s = reinterpret_cast<const Pixel3*>(src.data + static_cast<std::size_t>(y) * src.step);
-        Pixel3* d = reinterpret_cast<Pixel3*>(dst.data + static_cast<std::size_t>(y) * dst.step);
+        Pixel3* d = reinterpret_cast<Pixel3*>(converted.data + static_cast<std::size_t>(y) * converted.step);
         for (int x = 0; x < src.cols; ++x) {
             d[x].b = s[x].r;
             d[x].g = s[x].g;
             d[x].r = s[x].b;
         }
     }
+    dst = std::move(converted);
 }
 
 // ---------------------------------------------------------------------------
@@ -478,7 +533,7 @@ inline void cvt_yuy2_to_bgr(const Image& src, Image& dst)
         dst = Image();
         return;
     }
-    dst = Image(src.rows, src.cols, 3);
+    Image converted(src.rows, src.cols, 3);
 
     constexpr int kShift = 12;
     constexpr int kCbCoeffB = static_cast<int>(1.773 * (1 << kShift) + 0.5);
@@ -492,8 +547,8 @@ inline void cvt_yuy2_to_bgr(const Image& src, Image& dst)
 
     for (int y = 0; y < src.rows; ++y) {
         const std::uint8_t* s = src.data + static_cast<std::size_t>(y) * src.step;
-        std::uint8_t* d = dst.data + static_cast<std::size_t>(y) * dst.step;
-        for (int x = 0; x < src.cols; x += 2) {
+        std::uint8_t* d = converted.data + static_cast<std::size_t>(y) * converted.step;
+        for (std::size_t x = 0; x < static_cast<std::size_t>(src.cols); x += 2) {
             // [Y0, Cb, Y1, Cr]；奇数宽度的末列没有配对像素，色度/亮度沿用本组
             const int y0 = s[0];
             const int cb = s[1] - 128;
@@ -511,10 +566,10 @@ inline void cvt_yuy2_to_bgr(const Image& src, Image& dst)
                 d[5] = clamp8(y1 + ((kCrCoeffR * cr) >> kShift));
             }
 
-            s += 4;
-            d += 6;
+            if (x + 2 < src.cols) { s += 4; d += 6; }
         }
     }
+    dst = std::move(converted);
 }
 
 // ---------------------------------------------------------------------------
@@ -551,8 +606,11 @@ inline void cvt_color(const Image& src, Image& dst, ColorConversionCode code)
         cvt_bgr_to_bgra(src, dst);
         break;
     case COLOR_NONE:
-    default:
         dst = src;
+        break;
+    default:
+        // 未声明的转换码是错误，不等于「无需转换」
+        dst = Image();
         break;
     }
 }

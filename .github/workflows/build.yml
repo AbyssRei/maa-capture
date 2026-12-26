@@ -97,12 +97,21 @@ jobs:
           if ($LASTEXITCODE) { throw 'Python 3.12 regression failed' }
       - uses: actions/setup-python@v7
         with: {python-version: '3.x'}
-      - name: Original ABI 2 C consumer
+      - name: Install SDK and verify the installed consumer
         run: |
-          cmake --install build --config Release --prefix build-compat-install
+          cmake --install build --config Release --prefix build-install
           if ($LASTEXITCODE) { throw 'Install failed' }
-          python scripts/check-legacy-c-consumer.py --prefix build-compat-install
-          if ($LASTEXITCODE) { throw 'Original C caller compatibility failed' }
+          cmake -S tests/install-consumer -B build-consumer -DCMAKE_PREFIX_PATH="$PWD/build-install" -DMWS_TEST_PACKAGE_COMPONENTS=ON
+          if ($LASTEXITCODE) { throw 'Consumer configure failed' }
+          cmake --build build-consumer --config Release --parallel
+          if ($LASTEXITCODE) { throw 'Consumer build failed' }
+          $savedPath=$env:PATH
+          try {
+            $env:PATH=(Join-Path (Resolve-Path build-install).Path 'bin')+';'+$savedPath
+            $consumer=if ($IsWindows) { Join-Path (Resolve-Path build-consumer).Path 'Release/maa_capture_consumer.exe' } else { Join-Path (Resolve-Path build-consumer).Path 'maa_capture_consumer' }
+            & $consumer
+            if ($LASTEXITCODE) { throw 'Installed SDK consumer failed' }
+          } finally { $env:PATH=$savedPath }
       - name: Binding syntax and type checks
         run: |
           cargo check --locked --manifest-path bindings/rust/Cargo.toml --examples
