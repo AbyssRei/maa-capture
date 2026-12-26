@@ -40,6 +40,16 @@ function load() {
     return api;
 }
 function init(type) {const value=koffi.decode(Buffer.alloc(koffi.sizeof(type)),type);value.struct_size=koffi.sizeof(type);return value;}
+function writeCallbackError(out,error) {
+    // Keep the original thrown value in the Manager report; the C error has
+    // a bounded UTF-8 message and cannot represent arbitrary JavaScript values.
+    try {
+        let message=Buffer.from(String(error?.message??error).replaceAll('\0','\\0'));
+        if(message.length>255){let end=255;while((message[end]&0xc0)===0x80)--end;message=message.subarray(0,end);}
+        const value=init(T.MaaWSError);Object.assign(value,{code:13,stage:5,message:message.toString()||'Provider capture callback threw'});
+        koffi.encode(out,T.MaaWSError,value);
+    }catch{} // The DLL supplies CAPTURE_FAILED if no valid error was written.
+}
 function key(value,capacity=512) {if(typeof value!=='string'||value.includes('\0')||Buffer.byteLength(value)>=capacity)throw new RangeError('Invalid UTF-8 key');return value;}
 function uint(value,bits=64) {if(typeof value==='number'&&!Number.isSafeInteger(value))throw new RangeError('Unsafe integer; use bigint');if(typeof value!=='number'&&typeof value!=='bigint')throw new TypeError('Expected integer');const b=BigInt(value);if(b<0n||b>=(1n<<BigInt(bits)))throw new RangeError('Integer out of range');return b;}
 function monitorTarget(value) {return Object.freeze({type:1,source_key:key(value)});}
@@ -51,6 +61,8 @@ function providerFrame(sourceKey,data,width,height,channels=4,step=width*channel
     return {image:{width,height,channels,step,data:Buffer.from(data)},source};
 }
 class Manager {
+    #callbackFailures=[];
+    #retired=[];
     constructor({target,methods=0n,framepoolCache=false,policy=null}) {
         if(!target||![1,2,5].includes(target.type))throw new TypeError('Explicit target is required');
         const allowed=target.type===1?['type','source_key']:target.type===2?['type','platform','window_id','process_id']:['type','scope','source_key'];
@@ -77,32 +89,61 @@ class Manager {
         if(!this.handle)throw new Error(e.message);
     }
     require(){if(!this.handle)throw new Error('Manager is closed');return this.handle;}
-    connect(){return !!this.api.connect(this.require());}
+    connect(){const h=this.require();this.#callbackFailures.length=0;return !!this.api.connect(h);}
     cancellationHandle(){if(!this.api.cancelHandle)throw new Error('Native library does not support cancellation');const h=this.api.cancelHandle(this.require());if(!h)throw new Error('Cancellation handle creation failed');return new Cancellation(this.api,h);}
     lastError(){const e=init(T.MaaWSError);this.api.error(this.require(),e);return Object.freeze(e);}
+    lastCallbackErrors(){return Object.freeze(this.#callbackFailures.slice());}
+    #record(phase,error){this.#callbackFailures.push(Object.freeze({phase,error}));}
+    #unregister(pointers) {
+        const failures=[];
+        for(const p of pointers){
+            try{koffi.unregister(p);}
+            catch(error){this.#retired.push(p);failures.push(error);}
+        }
+        return failures;
+    }
     registerCustomUnit(sourceKey,{screencap,inactive}) {
+        const handle=this.require(),source=key(sourceKey);
         let pixels=null;
+        const release=()=>{if(pixels){koffi.free(pixels);pixels=null;}};
         const pointers=[];
         const register=(fn,type)=>{const p=koffi.register(fn,koffi.pointer(type));pointers.push(p);return p;};
-        const cb={struct_size:koffi.sizeof(Callbacks),reserved:0,connect:null,
-            screencap:register((_ctx,out)=>{
-                try {
-                    const f=screencap();if(!f)return 0;const i=f.image;
-                    pixels=koffi.alloc('uint8',i.data.length);koffi.encode(pixels,koffi.array('uint8',i.data.length),i.data);
-                    const input=init(T.MaaWSFrameInput);
-                    input.image=Object.assign(init(T.MaaWSImageView),{width:Number(uint(i.width,32)),height:Number(uint(i.height,32)),channels:Number(uint(i.channels,32)),step:uint(i.step),data_size:BigInt(i.data.length),data:pixels});
-                    input.info=Object.assign(init(T.MaaWSFrameInfo),f.source);
-                    koffi.encode(out,T.MaaWSFrameInput,input);return 1;
-                }catch(e){return 0;}
-            },CaptureCb),
-            release_frame:register(()=>{if(pixels){koffi.free(pixels);pixels=null;}},VoidCb),
-            inactive:register(()=>{try{if(inactive)inactive();}catch{}},VoidCb)};
-        let ok=false;
-        try {ok=!!this.api.register(this.require(),key(sourceKey),this.target.scope,0,cb,null);return ok;}
-        finally {if(ok)this.callbacks.push(pointers);else for(const p of pointers)koffi.unregister(p);}
+        let ok=false,threw=false;
+        this.callbacks.push(pointers);
+        try {
+            const cb={struct_size:koffi.sizeof(Callbacks),reserved:0,connect:null,
+                screencap:register((_ctx,out,errorOut)=>{
+                    try {
+                        // Retry a previous failed release before replacing its pointer.
+                        release();
+                        const f=screencap();if(!f)return 0;const i=f.image;
+                        pixels=koffi.alloc('uint8',i.data.length);koffi.encode(pixels,koffi.array('uint8',i.data.length),i.data);
+                        const input=init(T.MaaWSFrameInput);
+                        input.image=Object.assign(init(T.MaaWSImageView),{width:Number(uint(i.width,32)),height:Number(uint(i.height,32)),channels:Number(uint(i.channels,32)),step:uint(i.step),data_size:BigInt(i.data.length),data:pixels});
+                        input.info=Object.assign(init(T.MaaWSFrameInfo),f.source);
+                        koffi.encode(out,T.MaaWSFrameInput,input);return 1;
+                    }catch(error){this.#record('capture',error);writeCallbackError(errorOut,error);return 0;}
+                },CaptureCb),
+                release_frame:register(()=>{try{release();}catch(error){this.#record('release',error);}},VoidCb),
+                inactive:register(()=>{
+                    try{release();}catch(error){this.#record('release',error);}
+                    try{if(inactive)inactive();}catch(error){this.#record('inactive',error);}
+                },VoidCb)};
+            ok=!!this.api.register(handle,source,this.target.scope,0,cb,null);
+            return ok;
+        }catch(error){threw=true;throw error;}
+        finally {
+            if(!ok){
+                this.callbacks.pop();
+                const failures=this.#unregister(pointers);
+                for(const error of failures)this.#record('unregister',error);
+                if(!threw&&failures.length)throw failures[0];
+            }
+        }
     }
     screencap(){
-        const out=[null];if(!this.api.capture(this.require(),out))return null;
+        const h=this.require();this.#callbackFailures.length=0;
+        const out=[null];if(!this.api.capture(h,out))return null;
         try {
             const image=init(T.MaaWSImageView),source=init(T.MaaWSFrameInfo);
             if(!this.api.image(out[0],image)||!this.api.info(out[0],source))throw new Error('Invalid frame');
@@ -112,8 +153,18 @@ class Manager {
             return Object.freeze({image:Object.freeze({width:image.width,height:image.height,channels:image.channels,step:image.step,data}),source:Object.freeze(source),sample:Object.freeze(sample)});
         }finally{this.api.free(out[0]);}
     }
-    inactive(){this.api.inactive(this.require());}
-    close(){if(this.handle){this.api.destroy(this.handle);this.handle=null;for(const group of this.callbacks)for(const p of group)koffi.unregister(p);this.callbacks=[];}}
+    inactive(){const h=this.require();this.#callbackFailures.length=0;this.api.inactive(h);}
+    close(){
+        if(this.handle){
+            this.#callbackFailures.length=0;
+            this.api.destroy(this.handle);this.handle=null;
+        }
+        const pointers=this.#retired.concat(...this.callbacks);
+        this.#retired=[];this.callbacks=[];
+        const failures=this.#unregister(pointers);
+        for(const error of failures)this.#record('unregister',error);
+        if(failures.length)throw failures[0];
+    }
 }
 class Cancellation {
     constructor(api,handle){this.api=api;this.handle=handle;}

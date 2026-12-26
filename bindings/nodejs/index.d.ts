@@ -11,12 +11,14 @@ export function monitorTarget(key:string):CaptureTarget;
 export function windowTarget(id:number|bigint,processId?:number|bigint):CaptureTarget;
 export function customTarget(key:string,scope?:number):CaptureTarget;
 export function providerFrame(key:string,data:Buffer,width:number,height:number,channels?:number,step?:number,scope?:number):CaptureFrame;
+export interface CallbackFailure {readonly phase:'capture'|'release'|'inactive'|'unregister'; readonly error:unknown}
 export class Manager {
     constructor(options:{target:CaptureTarget;methods?:number|bigint;framepoolCache?:boolean;policy?:CapturePolicy|null});
     connect():boolean;
     cancellationHandle():Cancellation;
     screencap():CaptureFrame|null;
     lastError():Readonly<{code:number;message:string;[key:string]:unknown}>;
+    lastCallbackErrors():readonly CallbackFailure[];
     registerCustomUnit(key:string,callbacks:{screencap():CaptureFrame|null;inactive?():void}):boolean;
     inactive():void;
     close():void;
