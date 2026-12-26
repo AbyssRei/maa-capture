@@ -9,10 +9,75 @@ import sys
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 KEY = 'mask-fixture'
+AGE_KEY = 'age-fixture'
 METHOD = 4
 RAW = (1, 2, 0, 99)
 UNKNOWN = (0, 0, 0, 0)
 EXPECTED = {'enabled': (1, 2, 0, 0), 'disabled': UNKNOWN}
+# Values are deliberately unequal, including one above JavaScript's safe range.
+AGE_CASES = {
+    'library': (0, 101, 0),
+    'native': (0, 0, 9007199254740993),
+    'both': (0, 303, 707),
+    'cache': (2, 313, 717),
+    'fresh': (8, 323, 727),
+    'fresh-cache': (10, 333, 737),
+    'max-library': (0, (1 << 63) - 1, 0),
+    'max-native': (0, 0, (1 << 63) - 1),
+    'custom': (0, 0, 747),
+}
+AGE_UNSUPPORTED = 'fixture rejects native age on custom targets'
+AGE_INVALID = 'fixture rejects unknown policy flags'
+AGE_NATIVE_ERROR = {
+    'Python': 'native 3 1 ', 'Node': 'Error ', 'Java': 'IllegalArgumentException ',
+    'C#': 'InvalidOperationException ', 'Go': 'create: ', 'Rust': '',
+}
+AGE_MISSING = {
+    'Python': 'RuntimeError Native sample age policy is not available yet',
+    'Node': 'Error Native sample age policy is not available',
+    'Java': 'UnsupportedOperationException Native library does not support native sample age limits',
+    'C#': 'NotSupportedException Native library does not support native sample age limits',
+    'Go': 'native library does not support native sample age limits',
+    'Rust': 'Native library does not support native sample age',
+}
+UNSIGNED_RANGE_CASES = ('negative-native', 'negative-library', 'overflow-native', 'overflow-library')
+AGE_RANGE = {
+    'Python': [f'{case} ValueError Integer outside unsigned 64-bit range' for case in UNSIGNED_RANGE_CASES],
+    'Node': [f'{case} RangeError Integer out of range' for case in UNSIGNED_RANGE_CASES]
+            + ['unsafe-native RangeError Unsafe integer; use bigint'],
+    'Java': [f'{case} IllegalArgumentException Invalid policy flags or negative duration'
+             for case in ('negative-native', 'negative-library')],
+    'C#': ['unknown-flags ArgumentOutOfRangeException policy'],
+    'Go': [f'unknown-flags create: {AGE_INVALID}'],
+    'Rust': [f'unknown-flags {AGE_INVALID}'],
+}
+
+
+def check_age(name, cmd, env, mode, session=None):
+    cases = dict(AGE_CASES)
+    if name != 'Java':
+        # Java deliberately exposes nonnegative signed long; the other APIs carry uint64.
+        cases['uint64-max-library'] = (0, (1 << 64) - 1, 0)
+        cases['uint64-max-native'] = (0, 0, (1 << 64) - 1)
+    entries = [':'.join(map(str, (case, *values))) for case, values in cases.items()]
+    cmd = [*cmd, AGE_KEY, str(METHOD), 'age', *entries]
+    result = subprocess.run(cmd, env=env, cwd=ROOT, stdout=subprocess.PIPE, encoding='utf-8',
+                            timeout=180, check=True)
+    lines = result.stdout.splitlines()
+    rows = [line[4:] for line in lines if line.startswith('AGE ')]
+    expected = []
+    for case, (flags, library, native) in cases.items():
+        if native and mode != 'enabled':
+            outcome = AGE_MISSING[name]
+        elif case == 'custom':
+            outcome = AGE_NATIVE_ERROR[name] + AGE_UNSUPPORTED
+        else:
+            outcome = f'{session} {flags} {library} {native}'
+        expected.append(f'{case} {outcome}')
+    expected.extend(AGE_RANGE[name])
+    if rows != expected:
+        raise RuntimeError(f'{name} {mode}: age policy mismatch: expected {expected}, got {rows}')
+    print(f'{name} {mode}: {len(rows)} age policy cases passed', flush=True)
 
 
 class WrongABI(RuntimeError):
@@ -21,10 +86,7 @@ class WrongABI(RuntimeError):
         self.version = version
 
 
-def check_fixture(dll, mode, session):
-    # Check the actual wire values independently of all six decoders. A
-    # disabled fixture that zeroed the field would hide a missing feature gate.
-    from maa_capture import _ffi as F
+def load_abi4(dll):
     from maa_capture._core import setup
 
     lib = C.CDLL(str(dll))
@@ -34,6 +96,15 @@ def check_fixture(dll, mode, session):
     if abi != 4:
         raise WrongABI(abi)
     setup(lib)
+    return lib
+
+
+def check_fixture(dll, mode, session):
+    # Check the actual wire values independently of all six decoders. A
+    # disabled fixture that zeroed the field would hide a missing feature gate.
+    from maa_capture import _ffi as F
+
+    lib = load_abi4(dll)
     features = lib.MaaWSGetApiFeatures()
     if bool(features & 8192) != (mode == 'enabled'):
         raise RuntimeError(f'{mode}: wrong feature mask {features:#x}')
@@ -60,6 +131,57 @@ def check_fixture(dll, mode, session):
                     raise RuntimeError(f'{mode}: invalid raw sample {index}')
             finally:
                 lib.MaaWSFrameDestroy(frame)
+    finally:
+        lib.MaaWSManagerDestroy(manager)
+
+
+def check_age_wire(dll, mode, session=None):
+    from maa_capture import _ffi as F
+
+    lib = load_abi4(dll)
+    features = lib.MaaWSGetApiFeatures()
+    if bool(features & 16384) != (mode == 'enabled'):
+        raise RuntimeError(f'{mode}: wrong native age feature mask {features:#x}')
+    options = F.MaaWSCaptureOptions(struct_size=C.sizeof(F.MaaWSCaptureOptions))
+    options.target.struct_size = C.sizeof(options.target)
+    options.target.type = 5
+    options.target.scope = 8
+    options.target.source_key = AGE_KEY.encode()
+    options.policy.max_native_sample_age_ns = 747
+
+    def expect_create_error(code, message=None):
+        error = F.MaaWSError(struct_size=C.sizeof(F.MaaWSError))
+        handle = lib.MaaWSManagerCreate(C.byref(options), C.byref(error))
+        if handle:
+            lib.MaaWSManagerDestroy(handle)
+        if handle or (error.code, error.stage) != (code, 1) or (message and error.message != message.encode()):
+            raise RuntimeError(f'{mode}: expected create error {code}, got {error.code}/{error.stage}: {error.message!r}')
+
+    expect_create_error(3, AGE_UNSUPPORTED)
+
+    options.target.type, options.target.scope, options.methods = 1, 0, METHOD
+    options.policy.flags = 64
+    expect_create_error(1, AGE_INVALID)
+    # The feature-off DLL must accept this raw call with both nonzero limits;
+    # that makes any successful Manager call with native age a real gate failure.
+    options.policy.flags = 10
+    options.policy.max_sample_age_ns = 257
+    options.policy.max_native_sample_age_ns = (1 << 64) - 9
+    manager = lib.MaaWSManagerCreate(C.byref(options), None)
+    if not manager:
+        raise RuntimeError(f'{mode}: fixture rejected raw monitor ages')
+    try:
+        frame = C.c_void_p()
+        if not lib.MaaWSManagerConnect(manager) or not lib.MaaWSManagerScreencap(manager, C.byref(frame)):
+            raise RuntimeError(f'{mode}: fixture age capture failed')
+        try:
+            sample = F.MaaWSFrameSampleInfo(struct_size=C.sizeof(F.MaaWSFrameSampleInfo))
+            if not lib.MaaWSFrameGetSampleInfo(frame, C.byref(sample)) or (
+                    sample.session_id, sample.delivered_at_ns, sample.sampled_at_ns,
+                    sample.native_sampled_at_ns) != (session, 10, 257, (1 << 64) - 9):
+                raise RuntimeError(f'{mode}: fixture sent incorrect raw policy values')
+        finally:
+            lib.MaaWSFrameDestroy(frame)
     finally:
         lib.MaaWSManagerDestroy(manager)
 
@@ -123,15 +245,13 @@ def main():
     build_id = (build / 'fixture-id.txt').read_text(encoding='ascii')
     sessions = {mode: int(prefix + build_id) for mode, prefix in
                 [('enabled', '1'), ('disabled', '2'), ('zero', '3')]}
-    for mode, session in sessions.items():
-        native = build / mode / 'Release'
-        dll = native / 'maa-capture.dll'
-        check_fixture(dll.resolve(strict=True), mode, session)
-        # Do not pass the expected identity to the probes. It must come from
-        # the DLL through the public Manager, not from the parent preflight.
-        env = dict(os.environ, MAA_WS_LIB=str(dll), PYTHONPATH=str(ROOT / 'bindings/python/src'),
-                   PATH=str(native) + os.pathsep + os.environ['PATH'], CGO_ENABLED='0')
-        probes = {
+
+    def probe_env(dll):
+        return dict(os.environ, MAA_WS_LIB=str(dll), PYTHONPATH=str(ROOT / 'bindings/python/src'),
+                    PATH=str(dll.parent) + os.pathsep + os.environ['PATH'], CGO_ENABLED='0')
+
+    def probes(native):
+        return {
             'Python': [sys.executable, '-B', HERE / 'probe.py'],
             'Node': ['node', HERE / 'probe.js'],
             'Java': ['java', '--enable-native-access=ALL-UNNAMED', f'-Djna.library.path={native}',
@@ -140,8 +260,24 @@ def main():
             'Go': ['go', '-C', 'bindings/golang', 'run', HERE / 'probe.go'],
             'Rust': [build / 'probe.exe'],
         }
-        for name, cmd in probes.items():
-            check(name, cmd, env, mode, sessions)
+
+    for mode, session in sessions.items():
+        native = build / mode / 'Release'
+        dll = (native / 'maa-capture.dll').resolve(strict=True)
+        check_fixture(dll, mode, session)
+        # Do not pass the expected identity to the probes. It must come from
+        # the DLL through the public Manager, not from the parent preflight.
+        for name, cmd in probes(native).items():
+            check(name, cmd, probe_env(dll), mode, sessions)
+
+    for directory, mode, session in [('age', 'enabled', int('4' + build_id)),
+                                     ('disabled', 'disabled', sessions['disabled'])]:
+        native = build / directory / 'Release'
+        dll = (native / 'maa-capture.dll').resolve(strict=True)
+        check_age_wire(dll, mode, session)
+        for name, cmd in probes(native).items():
+            check_age(name, cmd, probe_env(dll), mode, session)
+
 
 
 if __name__ == '__main__':

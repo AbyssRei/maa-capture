@@ -374,12 +374,23 @@ class BindingTests(unittest.TestCase):
             self.assertEqual(result.protected_content_status, status if status < 3 else 0)
             with self.assertRaises(FrozenInstanceError):
                 result.protected_content_status = 1
-        with self.assertRaisesRegex(RuntimeError, "Native sample age"):
-            Manager(CaptureOptions(target=CustomTarget("test"), policy=CapturePolicy(max_native_sample_age_ns=1)))
         with self.assertRaisesRegex(RuntimeError, "PipeWire"):
             Manager(CaptureOptions(target=CustomTarget("test"), policy=CapturePolicy(pipewire_cache=True)))
         with self.assertRaisesRegex(RuntimeError, "PipeWire"):
             Manager(CaptureOptions(target=PipeWireTarget(1,1)))
+
+    def test_native_age_creation_policy(self):
+        features = runtime_info().features
+        self.assertEqual(bool(features & 16384), sys.platform == 'win32')
+        options = CaptureOptions(target=CustomTarget('test'), policy=CapturePolicy(max_native_sample_age_ns=1))
+        if sys.platform == 'win32':
+            with self.assertRaises(CaptureException) as result:
+                Manager(options)
+            self.assertEqual((result.exception.error.code, result.exception.error.stage), (3, 1))
+        else:
+            with self.assertRaisesRegex(RuntimeError, 'Native sample age policy is not available') as result:
+                Manager(options)
+            self.assertNotIsInstance(result.exception, CaptureException)
 
     def test_total_deadline_after_uncancellable_callback(self):
         for policy in (CapturePolicy(connect_timeout_ns=1_000_000),CapturePolicy(first_frame_timeout_ns=1_000_000)):

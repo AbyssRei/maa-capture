@@ -40,6 +40,8 @@ MethodBehavior = _value_type("MethodBehavior", F.MaaWSMethodBehavior)
 
 @dataclass(frozen=True, slots=True)
 class CapturePolicy:
+    """Independent library and trusted native age limits in ns (0 disables either limit)."""
+
     framepool_cache: bool = False
     dxgi_cache: bool = False
     pipewire_cache: bool = False
