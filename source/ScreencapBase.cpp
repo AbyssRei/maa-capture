@@ -164,6 +164,9 @@ std::optional<CaptureFrame> TargetScreencapBase::screencap() {
         }
         source_.limitations |= MAA_WS_LIMIT_VISIBLE_DESKTOP;
     }
+    // The sample time is taken before the backend reads pixels: readback time
+    // must not make a frame look younger than its pixels.
+    const auto sampled_at_ns = capture_clock_ns();
     auto image = capture_image();
     if (operation_ && !operation_->check(error_,method_)) { invalidate_cache("interrupted"); return {}; }
     if (!image || image->empty()) {
@@ -199,7 +202,7 @@ std::optional<CaptureFrame> TargetScreencapBase::screencap() {
     }
     source_.pixel_width = image->cols; source_.pixel_height = image->rows;
     source_.content_rect = { 0, 0, double(image->cols), double(image->rows) };
-    source_.timestamp_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    source_.timestamp_ns = sampled_at_ns;
     CaptureFrame frame { std::move(*image), source_ };
     frame.sample = {sizeof(MaaWSFrameSampleInfo), MAA_WS_SAMPLE_NEW, ++next_sample_, source_.timestamp_ns, 0, capture_session_};
     if (operation_ && !operation_->accepts(frame,error_)) return {};

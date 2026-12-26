@@ -18,24 +18,36 @@ struct FakeWindow : mws::detail::WindowStateOps {
     mws::detail::LayeredAttributes attrs {7, 3, 123};
     bool alive = true, minimized = true, restored = false, unreadable = false;
     int alpha_writes = 0, fail_alpha = 0, conflicts = 0, style_writes = 0;
+    int minimize_calls = 0;
+    bool fail_style_rollback = false, fail_minimize_once = false;
     bool valid() override { return alive; }
     bool read_style(uint64_t& out) override { out = style; return true; }
-    bool write_style(uint64_t value) override { ++style_writes; style = value; return true; }
+    bool write_style(uint64_t value) override {
+        if (++style_writes > 1 && fail_style_rollback) return false;
+        style = value; return true;
+    }
     bool read_layered(mws::detail::LayeredAttributes& out) override { out = attrs; return !unreadable; }
     bool write_layered(const mws::detail::LayeredAttributes& value) override {
         if (++alpha_writes == fail_alpha) return false;
         attrs = value; return true;
     }
-    bool show(bool value) override { minimized = value; return true; }
+    bool show(bool value) override {
+        if (value) {
+            ++minimize_calls;
+            if (std::exchange(fail_minimize_once, false)) return false;
+        }
+        minimized = value; return true;
+    }
     bool user_restored() override { return restored; }
     bool conflict() override { ++conflicts; return false; }
 };
 struct FakeUnit : mws::ScreencapBase {
     int& active_count;
-    int samples = 0, stops = 0, fail_sample = 0, delay_ms = 0;
+    int samples = 0, stops = 0, release_calls = 0, unbind_calls = 0, fail_sample = 0, delay_ms = 0;
     bool active = false, overlap = false, throws = false, pending_valid = true;
+    bool fail_release = false, throw_release = false, throw_prepare = false, throw_bind = false, throw_unbind = false;
     mws::Image pixels {1, 1, 3};
-    std::function<void()> entered;
+    std::function<void()> entered, unbinding;
     bool cooperative = false;
     explicit FakeUnit(int& count) : active_count(count) { pixels.data[0] = 42; }
     std::optional<mws::CaptureFrame> screencap() override {
@@ -43,7 +55,10 @@ struct FakeUnit : mws::ScreencapBase {
         ++samples;
         if (entered) entered();
         if (throws) throw std::runtime_error("injected capture failure");
-        if (samples == fail_sample) { error_ = mws::capture_error(MAA_WS_TIMEOUT, MAA_WS_STAGE_CAPTURE, "injected timeout"); return {}; }
+        if (samples == fail_sample) {
+            error_ = mws::capture_error(MAA_WS_TIMEOUT, MAA_WS_STAGE_CAPTURE, "injected timeout", 0, 42, "sample-test");
+            return {};
+        }
         if (delay_ms) {
             const auto until=std::chrono::steady_clock::now()+std::chrono::milliseconds(delay_ms);
             do {
@@ -57,12 +72,67 @@ struct FakeUnit : mws::ScreencapBase {
         return mws::CaptureFrame {pixels, info, {sizeof(MaaWSFrameSampleInfo),MAA_WS_SAMPLE_NEW,999,999,999,999}};
     }
     bool validate_pending_frame(const mws::CaptureFrame&) override { return pending_valid; }
+    void enable_diagnostics(bool enabled) override {
+        if (throw_prepare) {
+            active = true;
+            ++active_count;
+            throw std::runtime_error("injected prepare failure");
+        }
+        ScreencapBase::enable_diagnostics(enabled);
+    }
+    void set_operation(std::shared_ptr<mws::CaptureOperation> operation) override {
+        if (!operation) {
+            ++unbind_calls;
+            if (unbinding) unbinding();
+        }
+        ScreencapBase::set_operation(std::move(operation));
+        if (operation_ ? throw_bind : throw_unbind) throw std::runtime_error("injected operation hook failure");
+    }
+    bool release_resources() override {
+        ++release_calls;
+        if (throw_release) throw std::runtime_error("injected release exception");
+        if (fail_release) {
+            error_ = mws::capture_error(MAA_WS_PERMISSION_DENIED, MAA_WS_STAGE_CAPTURE, "injected release failure", 0, 5, "test");
+            return false;
+        }
+        inactive();
+        return true;
+    }
     void inactive() override { if (active) { --active_count; ++stops; active = false; } }
 };
 struct ProviderBackend : mws::TargetScreencapBase {
     ProviderBackend() : TargetScreencapBase(mws::CaptureTarget::wlr("test",0),mws::Method_Wlr) {}
     std::optional<mws::Image> capture_image() override {return mws::Image(2,3,3);}
 };
+static bool failed_apply_retry() {
+    FakeWindow window;
+    mws::detail::WindowStateTransaction transaction(1, 2, 2);
+    window.fail_alpha = 1;
+    window.fail_style_rollback = true;
+    const bool first = transaction.apply(window);
+    const bool retry = transaction.apply(window);
+    const bool falsely_restored = retry && window.minimized;
+    window.fail_style_rollback = false;
+    const bool recovered = transaction.apply(window) && !window.minimized;
+    const bool stopped = transaction.restore(window, true) && window.minimized && window.style == 8 && !transaction.modified();
+    std::printf("lease retry: first=%d retry=%d falsely_restored=%d recovered=%d stopped=%d\n",
+        first, retry, falsely_restored, recovered, stopped);
+    return !first && !retry && !falsely_restored && recovered && stopped;
+}
+
+static bool failed_minimize_retry() {
+    FakeWindow window;
+    mws::detail::WindowStateTransaction transaction(1, 2, 2);
+    if (!transaction.apply(window)) return false;
+    window.fail_minimize_once = true;
+    const bool first = transaction.restore(window, true);
+    window.style |= 16; // Changes to unrelated bits still belong to the caller.
+    const bool second = transaction.restore(window, true);
+    std::printf("rollback retry: first=%d second=%d minimized=%d calls=%d style=%llu\n",
+        first, second, window.minimized, window.minimize_calls, static_cast<unsigned long long>(window.style));
+    return !first && second && window.minimized && window.minimize_calls == 2 && window.style == 24 && !transaction.modified();
+}
+
 static int repair_contracts() {
     using namespace mws;
     using detail::WindowStateTransaction;
@@ -125,6 +195,106 @@ static int repair_contracts() {
         CHECK(!a->overlap && !b->overlap && !bad->overlap && active == 1 && a->stops == 2 && bad->stops == 1);
         auto frame = manager.screencap(); CHECK(frame && frame->source.timestamp_ns == 2 && b->samples == 2);
         manager.inactive(); CHECK(active == 0);
+        CHECK(a->release_calls == 2 && b->release_calls == 2 && bad->release_calls == 1);
+        CHECK(a->unbind_calls == 2 && b->unbind_calls == 3 && bad->unbind_calls == 1);
+    }
+    return 0;
+}
+static int manager_cleanup_contracts() {
+    using namespace mws;
+    int active = 0;
+    auto first = std::make_shared<FakeUnit>(active), unvisited = std::make_shared<FakeUnit>(active);
+    first->fail_sample = 1;
+    first->fail_release = true;
+    {
+        ScreencapMgr manager({CaptureTarget::custom("test")});
+        ScreencapMgrTestAccess::add(manager, "a", first);
+        ScreencapMgrTestAccess::add(manager, "b", unvisited);
+        CHECK(!manager.connect() && !manager.connected() && manager.selected_unit_name().empty());
+        const auto& error = manager.last_error();
+        CHECK(first->samples == 1 && first->release_calls == 1 && first->unbind_calls == 1);
+        CHECK(unvisited->samples == 0 && unvisited->release_calls == 0 && unvisited->unbind_calls == 0);
+        CHECK(error.code == MAA_WS_TIMEOUT && error.stage == MAA_WS_STAGE_CAPTURE && !std::strcmp(error.message, "injected timeout"));
+        CHECK(error.native_code == 42 && !std::strcmp(error.native_domain, "sample-test"));
+        CHECK(!manager.cancellation_handle()->request());
+    }
+    CHECK(first->release_calls == 1 && unvisited->release_calls == 0);
+    for (bool fail_bind : {false, true}) {
+        int active = 0;
+        auto unit = std::make_shared<FakeUnit>(active);
+        unit->throw_bind = fail_bind;
+        unit->throw_prepare = !fail_bind;
+        ScreencapMgr manager({CaptureTarget::custom("test")});
+        CHECK(manager.register_unit("test", MAA_WS_SCOPE_UNKNOWN, 0, unit));
+        CHECK(!manager.connect() && !manager.connected() && active == 0);
+        CHECK(manager.last_error().code == MAA_WS_INTERNAL_ERROR && manager.last_error().stage == MAA_WS_STAGE_CONNECT);
+        CHECK(unit->samples == 0 && unit->release_calls == 1 && unit->unbind_calls == int(fail_bind));
+        CHECK(!manager.cancellation_handle()->request());
+        unit->throw_prepare = unit->throw_bind = false;
+        CHECK(manager.connect() && manager.screencap());
+    }
+    {
+        int active = 0;
+        auto first = std::make_shared<FakeUnit>(active), other = std::make_shared<FakeUnit>(active);
+        first->throw_release = true;
+        ScreencapMgr manager({CaptureTarget::custom("test")});
+        ScreencapMgrTestAccess::add(manager, "a", first);
+        ScreencapMgrTestAccess::add(manager, "b", other);
+        CHECK(!manager.connect() && !manager.connected());
+        CHECK(manager.last_error().code == MAA_WS_INTERNAL_ERROR && manager.last_error().stage == MAA_WS_STAGE_CONNECT);
+        CHECK(first->release_calls == 1 && other->release_calls == 0);
+        CHECK(!manager.connect() && first->samples == 1 && other->samples == 0 && first->release_calls == 1);
+        CHECK(manager.last_error().code == MAA_WS_INVALID_STATE);
+    }
+    {
+        int active = 0;
+        auto unit = std::make_shared<FakeUnit>(active);
+        unit->fail_sample = 1;
+        unit->throw_unbind = true;
+        ScreencapMgr manager({CaptureTarget::custom("test")});
+        CHECK(manager.register_unit("test", MAA_WS_SCOPE_UNKNOWN, 0, unit));
+        CHECK(!manager.connect() && !manager.connected() && active == 0);
+        CHECK(manager.last_error().code == MAA_WS_TIMEOUT && unit->release_calls == 1 && unit->unbind_calls == 1);
+    }
+    {
+        int active = 0;
+        auto unit = std::make_shared<FakeUnit>(active);
+        ScreencapMgr manager({CaptureTarget::custom("test")});
+        CHECK(manager.register_unit("test", MAA_WS_SCOPE_UNKNOWN, 0, unit));
+        CHECK(manager.connect());
+        unit->throw_unbind = true;
+        CHECK(!manager.screencap() && !manager.connected() && active == 0);
+        CHECK(manager.last_error().code == MAA_WS_INTERNAL_ERROR && manager.last_error().stage == MAA_WS_STAGE_CAPTURE);
+        CHECK(unit->release_calls == 1 && unit->unbind_calls == 2);
+    }
+    {
+        int active = 0;
+        auto unit = std::make_shared<FakeUnit>(active);
+        unit->fail_sample = 2;
+        ScreencapMgr manager({CaptureTarget::custom("test")});
+        CHECK(manager.register_unit("test", MAA_WS_SCOPE_UNKNOWN, 0, unit));
+        CHECK(manager.connect() && manager.screencap());
+        CHECK(!manager.screencap() && manager.last_error().code == MAA_WS_TIMEOUT && manager.connected());
+        unit->fail_release = true;
+        CHECK(!manager.connect() && !manager.connected() && unit->samples == 2 && unit->release_calls == 1);
+        const auto& error = manager.last_error();
+        CHECK(error.code == MAA_WS_PERMISSION_DENIED && error.native_code == 5 && !std::strcmp(error.native_domain, "test"));
+        manager.inactive();
+        CHECK(unit->release_calls == 1);
+    }
+    {
+        int active = 0;
+        auto unit = std::make_shared<FakeUnit>(active);
+        auto* provider = unit.get();
+        ScreencapMgr manager({CaptureTarget::custom("test")});
+        CHECK(manager.register_unit("test", MAA_WS_SCOPE_UNKNOWN, 0, unit));
+        CHECK(manager.connect() && manager.screencap());
+        const auto signal = manager.cancellation_handle();
+        bool cancelled = false;
+        unit->entered = [&, provider] { cancelled = signal->request(); provider->fail_release = true; };
+        CHECK(!manager.screencap() && !manager.connected() && cancelled);
+        CHECK(manager.last_error().code == MAA_WS_CANCELLED && unit->release_calls == 1 && unit->unbind_calls == 3);
+        CHECK(!signal->request());
     }
     return 0;
 }
@@ -181,7 +351,170 @@ static int enhancement_contracts() {
     CHECK(!MaaWSManagerGetCancellationHandle(nullptr)&&!MaaWSCancelRequest(nullptr));MaaWSCancelHandleDestroy(nullptr);
     return 0;
 }
-int main() {
+static int unbind_interrupt(bool deadline, bool selected = false) {
+    using namespace mws;
+    int active = 0;
+    auto unit = std::make_shared<FakeUnit>(active);
+    auto untouched = std::make_shared<FakeUnit>(active);
+    CaptureOptions options {CaptureTarget::custom("test")};
+    if (deadline) {
+        if (selected) options.capture_timeout_ns = 200'000'000;
+        else options.connect_timeout_ns = 200'000'000;
+    }
+    ScreencapMgr manager(options);
+    ScreencapMgrTestAccess::add(manager, "a", unit);
+    if (selected) {
+        CHECK(manager.connect() && manager.screencap());
+    } else {
+        ScreencapMgrTestAccess::add(manager, "b", untouched);
+    }
+    const int previous_unbinds = unit->unbind_calls;
+    unit->throw_unbind = true;
+    unit->fail_release = true;
+    const auto signal = manager.cancellation_handle();
+    bool interrupted = false;
+    unit->unbinding = [&] {
+        if (deadline) {
+            // Wait out the actual operation budget, without changing its state.
+            std::this_thread::sleep_until(std::chrono::steady_clock::now() + std::chrono::milliseconds(220));
+            interrupted = true;
+        } else {
+            interrupted = signal->request();
+        }
+    };
+    const bool succeeded = selected ? manager.screencap().has_value() : manager.connect();
+    const bool connected = manager.connected();
+    const auto error = manager.last_error();
+    const bool cleared_selection = manager.selected_unit_name().empty();
+    manager.inactive();
+    if (unit->active) unit->inactive(); // Explicit fixture teardown: release was made to fail.
+    const auto unbinds = unit->unbind_calls - previous_unbinds;
+    std::printf("%s_unbind: deadline=%d interrupted=%d connected=%d code=%u stage=%u releases=%d unbinds=%d untouched=%d/%d/%d\n",
+        selected ? "capture" : "candidate", deadline, interrupted, connected, error.code, error.stage,
+        unit->release_calls, unbinds, untouched->samples, untouched->release_calls, untouched->unbind_calls);
+    CHECK(interrupted && !succeeded && !connected && cleared_selection);
+    CHECK(error.code == (deadline ? MAA_WS_DEADLINE_EXCEEDED : MAA_WS_CANCELLED));
+    CHECK(error.stage == (selected ? MAA_WS_STAGE_CAPTURE : MAA_WS_STAGE_CONNECT));
+    CHECK(unit->samples == (selected ? 2 : 1) && unit->release_calls == 1 && unbinds == 1);
+    CHECK(untouched->samples == 0 && untouched->release_calls == 0 && untouched->unbind_calls == 0);
+    CHECK(!signal->request());
+    return 0;
+}
+
+static bool image_copy_contracts() {
+    using namespace mws;
+    unsigned char guarded[8] {1, 2, 3, 4, 5, 6, 0xee, 0xee};
+    auto bgr = Image::wrap(1, 2, 3, guarded, 6);
+    Image bgra(1, 2, 4);
+    std::memset(bgra.data, 0x7b, 8);
+    bgra.copy_to(bgr);
+    const bool channels = guarded[0] == 1 && guarded[6] == 0xee && guarded[7] == 0xee;
+    Image rows(3, 1, 3);
+    for (int y = 0; y < 3; ++y) std::memset(rows.data + y * rows.step, y + 1, rows.step);
+    auto source = rows.roi(0, 0, 1, 2), destination = rows.roi(0, 1, 1, 2);
+    source.copy_to(destination);
+    const bool overlap = rows.data[3] == 1 && rows.data[6] == 2;
+    Image moved(std::move(rows));
+    const bool moved_from = rows.empty() && !moved.empty();
+    Image inplace(1, 1, 3);
+    inplace.data[0] = 9; inplace.data[1] = 27; inplace.data[2] = 81;
+    cvt_rgb_to_bgr(inplace, inplace);
+    const bool converted = !inplace.empty() && inplace.data[0] == 81 && inplace.data[1] == 27 && inplace.data[2] == 9;
+    unsigned char padded[12] {1, 2, 3, 0xee, 4, 5, 6, 0xee, 0xee, 0xee, 0xee, 0xee};
+    auto strided = Image::wrap(2, 1, 3, padded, 4);
+    const auto compact = strided.clone();
+    const unsigned char expected[] {1, 2, 3, 4, 5, 6};
+    const bool stride = compact.step == 3 && std::memcmp(compact.data, expected, sizeof(expected)) == 0;
+    // Simulate accidental public header mutation with a backing array large
+    // enough to observe the rejected access without an actual allocation overrun.
+    strided.rows = 3;
+    const bool bounded = strided.clone().empty() && strided.roi(0, 2, 1, 1).empty();
+    std::printf("image copy: mixed=%d guard=%02x,%02x overlap=%d rows=%u,%u,%u moved_from=%d inplace=%d stride=%d bounded=%d\n",
+        channels, guarded[6], guarded[7], overlap, moved.data[0], moved.data[3], moved.data[6], moved_from, converted, stride, bounded);
+    return channels && overlap && moved_from && converted && stride && bounded;
+}
+
+static bool image_interface_contracts() {
+    using namespace mws;
+    // A strided ROI has no continuous pixel sequence: pointer iteration must be
+    // refused instead of walking into the parent row's padding.
+    Image parent(2, 4, 3);
+    for (int y = 0; y < parent.rows; ++y)
+        for (int x = 0; x < parent.cols; ++x) std::memset(parent.data + y * parent.step + x * 3, 10 * y + x, 3);
+    auto view = parent.roi(1, 0, 2, 2);
+    const bool roi_refused = !view.empty() && view.begin<Pixel3>() == nullptr && view.end<Pixel3>() == nullptr
+        && view.at<Pixel3>(1, 1).b == 12;
+    const Pixel3* first = parent.begin<Pixel3>();
+    const bool continuous = first != nullptr && parent.end<Pixel3>() - first == 8 && first[4].b == 10
+        && parent.begin<Pixel4>() == nullptr;
+    // Scalar holds four values: a fill cannot represent five channels and must
+    // leave the image untouched rather than read past the scalar.
+    Image five(1, 1, 5);
+    std::memset(five.data, 0x5a, 5);
+    five.set_to(Scalar(11, 22, 33));
+    unsigned char expected_five[5];
+    std::memset(expected_five, 0x5a, sizeof(expected_five));
+    const bool fill_refused = std::memcmp(five.data, expected_five, sizeof(expected_five)) == 0;
+    Image four(1, 1, 4);
+    four.set_to(Scalar(11, 22, 33));
+    const bool fill_applied = four.data[0] == 11 && four.data[1] == 22 && four.data[2] == 33 && four.data[3] == 255;
+    // An undeclared conversion code is an error; COLOR_NONE deliberately shares.
+    Image source(1, 1, 3), unknown(1, 1, 3), shared, converted;
+    source.data[0] = 1; source.data[1] = 2; source.data[2] = 3;
+    cvt_color(source, unknown, static_cast<ColorConversionCode>(100));
+    cvt_color(source, shared, COLOR_NONE);
+    cvt_color(source, converted, COLOR_RGB2BGR);
+    const bool dispatch = unknown.empty() && !unknown.data && shared.data == source.data
+        && converted.data != source.data && converted.data[0] == 3 && converted.data[2] == 1;
+    std::printf("image interface: roi_refused=%d continuous=%d fill_refused=%d fill_applied=%d dispatch=%d\n",
+        roi_refused, continuous, fill_refused, fill_applied, dispatch);
+    return roi_refused && continuous && fill_refused && fill_applied && dispatch;
+}
+
+static bool sample_clock_contracts() {
+    // The library sample time must not include the backend's readback: a slow
+    // read must not make pixels look younger than they are.
+    struct TimedBackend : mws::TargetScreencapBase {
+        uint64_t pulled_at = 0;
+        TimedBackend() : TargetScreencapBase(mws::CaptureTarget::wlr("test",0),mws::Method_Wlr) {}
+        std::optional<mws::Image> capture_image() override {
+            pulled_at = mws::capture_clock_ns();
+            while (mws::capture_clock_ns() == pulled_at) {}
+            return mws::Image(2,3,3);
+        }
+    };
+    TimedBackend backend;
+    const auto frame = backend.screencap();
+    const bool delivered = frame && frame->sample.flags == MAA_WS_SAMPLE_NEW && frame->sample.sampled_at_ns;
+    const bool stamped_before_pull = delivered && frame->sample.sampled_at_ns <= backend.pulled_at;
+    const bool timestamp_matches = delivered && frame->sample.sampled_at_ns == frame->source.timestamp_ns;
+    std::printf("sample clock: delivered=%d stamped_before_pull=%d timestamp_matches=%d\n", delivered,
+        stamped_before_pull, timestamp_matches);
+    return stamped_before_pull && timestamp_matches;
+}
+int main(int argc, char** argv) {
+    if (argc == 2 && std::strcmp(argv[1], "image-copy") == 0) return image_copy_contracts() ? 0 : 1;
+    CHECK(image_copy_contracts());
+    if (argc == 2 && std::strcmp(argv[1], "image-interface") == 0) return image_interface_contracts() ? 0 : 1;
+    if (argc == 2 && std::strcmp(argv[1], "sample-clock") == 0) return sample_clock_contracts() ? 0 : 1;
+    CHECK(sample_clock_contracts());
+    CHECK(image_interface_contracts());
+    if (argc == 2 && std::strcmp(argv[1], "window-rollback") == 0) {
+        const bool lease = failed_apply_retry();
+        const bool minimize = failed_minimize_retry();
+        return lease && minimize ? 0 : 1;
+    }
+    CHECK(failed_apply_retry());
+    CHECK(failed_minimize_retry());
+    if (argc == 2 && std::strcmp(argv[1], "candidate-cancel") == 0) return unbind_interrupt(false);
+    if (argc == 2 && std::strcmp(argv[1], "candidate-deadline") == 0) return unbind_interrupt(true);
+    if (argc == 2 && std::strcmp(argv[1], "capture-cancel") == 0) return unbind_interrupt(false, true);
+    if (argc == 2 && std::strcmp(argv[1], "capture-deadline") == 0) return unbind_interrupt(true, true);
+    CHECK(unbind_interrupt(false) == 0);
+    CHECK(unbind_interrupt(true) == 0);
+    CHECK(unbind_interrupt(false, true) == 0);
+    CHECK(unbind_interrupt(true, true) == 0);
+    CHECK(manager_cleanup_contracts() == 0);
     CHECK(repair_contracts() == 0);
     CHECK(enhancement_contracts() == 0);
     using namespace mws;

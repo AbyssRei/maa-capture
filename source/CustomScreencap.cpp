@@ -4,6 +4,7 @@
 #include <cmath>
 #include <limits>
 #include <memory>
+#include <type_traits>
 #ifndef MWS_VERSION
 #define MWS_VERSION "unknown"
 #endif
@@ -11,6 +12,13 @@
 #define MWS_COMMIT "unknown"
 #endif
 namespace mws {
+#ifdef MWS_TEST_CANCEL_EPOCH
+// This copy of the C API entry point is linked only into the regression executable.
+void cancel_epoch_after_load();
+struct CaptureCancellationTestAccess {
+    static bool request(CaptureCancellation& signal) { return signal.request_after_load(cancel_epoch_after_load); }
+};
+#endif
 std::optional<CaptureFrame> CustomScreencapBridge::screencap() {
     error_ = capture_error(MAA_WS_OK, 0, "");
     if (!connected_) {
@@ -18,11 +26,24 @@ std::optional<CaptureFrame> CustomScreencapBridge::screencap() {
         if (callbacks_.connect && !callbacks_.connect(context_)) { error_ = capture_error(MAA_WS_CAPTURE_FAILED, MAA_WS_STAGE_CALLBACK, "Provider connect failed"); return {}; }
         connected_ = true;
     }
-    struct Release { MaaWSCustomScreencapCallbacks& cb; void* ctx; ~Release() { try { if (cb.release_frame) cb.release_frame(ctx); } catch (...) {} } } release { callbacks_, context_ };
     MaaWSFrameInput input {}; input.struct_size = sizeof(input); input.image.struct_size = sizeof(input.image); input.info.struct_size = sizeof(input.info);
-    if (!callbacks_.screencap(context_, &input, &error_)) {
-        if (!error_.code || error_.code > MAA_WS_STALE_FRAME || error_.struct_size != sizeof(error_) || !valid_text(error_.message) || !valid_text(error_.native_domain))
+    // connect may have requested cancellation or used up the operation's deadline.
+    // Only arm release_frame when actually entering the capture callback.
+    if (operation_ && !operation_->check(error_)) return {};
+    struct Release { MaaWSCustomScreencapCallbacks& cb; void* ctx; ~Release() { try { if (cb.release_frame) cb.release_frame(ctx); } catch (...) {} } } release { callbacks_, context_ };
+    // Keep callback output separate until it has been validated. A successful
+    // callback supplies a frame, not an error.
+    auto callback_error = error_;
+    if (!callbacks_.screencap(context_, &input, &callback_error)) {
+        if (callback_error.struct_size != sizeof(callback_error) || callback_error.reserved || callback_error.method ||
+            (callback_error.stage && callback_error.stage != MAA_WS_STAGE_CALLBACK && callback_error.stage != MAA_WS_STAGE_CAPTURE) ||
+            !callback_error.code || callback_error.code > MAA_WS_STALE_FRAME ||
+            !valid_text(callback_error.message) || !valid_text(callback_error.native_domain)) {
             error_ = capture_error(MAA_WS_CAPTURE_FAILED, MAA_WS_STAGE_CALLBACK, "Provider capture failed or returned an invalid error");
+        } else {
+            callback_error.stage = MAA_WS_STAGE_CALLBACK;
+            error_ = callback_error;
+        }
         return {};
     }
     const auto& p = input.image;
@@ -61,6 +82,9 @@ void CustomScreencapBridge::inactive() {
     connected_ = false;
 }
 }
+#ifdef MWS_TEST_FRAME_ALLOCATION
+namespace mws { void before_c_frame_allocation(); }
+#endif
 namespace {
 using namespace mws;
 struct ManagerHandleImpl { explicit ManagerHandleImpl(CaptureOptions o) : manager(std::move(o)) {} ScreencapMgr manager; };
@@ -161,7 +185,13 @@ MaaWSCancelHandle MaaWSManagerGetCancellationHandle(MaaWSManagerHandle h) {
     catch (...) { return nullptr; }
 }
 MaaWSBool MaaWSCancelRequest(MaaWSCancelHandle h) {
-    return h && (*static_cast<std::shared_ptr<CaptureCancellation>*>(h))->request();
+    if (!h) return 0;
+    auto& signal = **static_cast<std::shared_ptr<CaptureCancellation>*>(h);
+#ifdef MWS_TEST_CANCEL_EPOCH
+    return CaptureCancellationTestAccess::request(signal);
+#else
+    return signal.request();
+#endif
 }
 void MaaWSCancelHandleDestroy(MaaWSCancelHandle h) { delete static_cast<std::shared_ptr<CaptureCancellation>*>(h); }
 MaaWSBool MaaWSManagerRegisterCustomUnit(MaaWSManagerHandle h, const char* key, uint32_t scope, uint32_t valid, const MaaWSCustomScreencapCallbacks* cb, void* ctx) {
@@ -177,7 +207,19 @@ MaaWSBool MaaWSManagerScreencap(MaaWSManagerHandle h, MaaWSFrameHandle* out) {
     if (out) *out = nullptr;
     return guarded(h, MAA_WS_STAGE_CAPTURE, [&](auto& m) {
         if (!out) return m.fail(capture_error(MAA_WS_INVALID_ARGUMENT, MAA_WS_STAGE_CAPTURE, "Frame output is null"));
-        auto f = m.screencap(); if (!f) return false; *out = new CaptureFrame(std::move(*f)); return true;
+        if (!m.connected()) return m.fail(capture_error(MAA_WS_INVALID_STATE, MAA_WS_STAGE_CAPTURE, "Manager is not connected"));
+        // Reserve the opaque handle before Manager consumes a pending frame or
+        // records a delivery. Moving the result into it cannot fail.
+        static_assert(std::is_nothrow_move_assignable_v<CaptureFrame>);
+#ifdef MWS_TEST_FRAME_ALLOCATION
+        before_c_frame_allocation();
+#endif
+        auto handle = std::make_unique<CaptureFrame>();
+        auto frame = m.screencap();
+        if (!frame) return false;
+        *handle = std::move(*frame);
+        *out = handle.release();
+        return true;
     });
 }
 MaaWSBool MaaWSManagerGetLastError(MaaWSManagerHandle h, MaaWSError* error) { if (!h || !sized(error)) return 0; *error = manager(h)->last_error(); return 1; }
