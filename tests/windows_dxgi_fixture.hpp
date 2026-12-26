@@ -37,7 +37,7 @@ struct OutputState {
     // ROI fixture: 4x2 BGRA with four padding bytes at the end of each GPU row.
     unsigned char pixel[40] {first_pixel_blue, 27, 81, opaque_alpha, offset_pixel_blue, 4, 8, opaque_alpha};
 };
-// Keep the legacy single-output controls on state; adding B must not relabel A.
+// Keep single-output controls on state; adding B must not relabel A.
 struct State : OutputState {
     Failure fail = Failure::none;
     WindowInput window = WindowInput::valid;
