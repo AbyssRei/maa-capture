@@ -22,7 +22,7 @@ persistent 表示设备路径/UUID 的设备级范围，不保证驱动重装、
 DXGI 未实现旋转缓冲纠正时返回 UNSUPPORTED_GEOMETRY。
 DXGI 窗口裁剪要求客户区完全落在选定输出，不会移动/缩小窗口来凑尺寸。
 ScreenDC 和 DXGI 裁剪表示可见桌面内容，可能受到其他窗口遮挡；
-FramePool/PrintWindow 具备后台路径，但实际权限和应用支持仍需验证。
+FramePool/PrintWindow 具备后台路径，实际权限和应用支持须在对应环境验证。
 FramePool 在专属 MTA 线程使用无 DispatcherQueue 依赖的帧池；无新帧时可返回 TIMEOUT，
 不会用旧帧冒充本次捕获。伪最小化的样式恢复在下一次截图或停用时由调用线程执行。
 
@@ -31,7 +31,7 @@ macOS 使用设备 UUID、原生 display ID 和当前过滤器关联；
 不构造跨屏统一物理像素平面，不放大 point 尺寸截图后标记为 native。
 异步结果通过共享状态传递，超时后的回调不访问管理器或调用栈。
 
-Linux 本轮没有稳定设备身份承诺。Wlr 使用同一 Wayland 连接选中的 output，
+Linux 不提供稳定设备身份承诺。Wlr 使用同一 Wayland 连接选中的 output，
 不提供热插拔重绑定；PipeWire 的来源与范围来自外部授权声明，
 调用方负责 Portal 会话。FD 连接后按 PipeWire 所有权规则移交，不能重复交给新连接。
 使用过的 Portal FD 在停用/连接失败后不能自动重连到会话 daemon；
@@ -40,4 +40,4 @@ Linux 本轮没有稳定设备身份承诺。Wlr 使用同一 Wayland 连接选�
 
 几何定义依据 [Windows QueryDisplayConfig](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-querydisplayconfig)、
 [Apple SCContentFilter](https://developer.apple.com/documentation/screencapturekit/sccontentfilter)。
-实际平台验收状态见 [验证记录](CAPTURE_SOURCE_VALIDATION.md)。
+跨平台实机验收须在各目标平台分别执行。

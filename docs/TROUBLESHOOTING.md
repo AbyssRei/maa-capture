@@ -16,8 +16,8 @@ MaaWSGetMethodCapabilities 的 available 只代表已编入，不证明权限或
 枚举错误与成功的空列表分开；系统未明确报告权限拒绝时不猜测权限错误。
 Linux 稳定显示器枚举返回不支持。
 
-绑定首先检查 MaaWSGetAbiVersion。缺少符号或 ABI != 2 时升级整套 SDK/绑定，
-不能通过改函数原型或退回旧 setter 绕过。Python 的 lib_path 无法确定系统加载位置时
+绑定首先检查 MaaWSGetAbiVersion。缺少符号或返回值与绑定要求的 ABI（当前为 4）不符时，升级整套 SDK/绑定，
+不能通过修改函数原型绕过。Python 的 lib_path 无法确定系统加载位置时
 返回 None；建议诊断时显式指定 --lib。
 
 诊断工具 sample/diagnose_capture.py 支持 --list-monitors、--target、--key、
