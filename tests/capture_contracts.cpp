@@ -561,7 +561,12 @@ int main(int argc, char** argv) {
     CHECK(!MaaWSManagerCreate(&options, &e) && e.code == MAA_WS_UNSUPPORTED_OPTION);
 #endif
     CHECK(!(MaaWSManagerGetAvailableMethods() & MAA_WS_METHOD_PIPEWIRE));
+#if defined(_WIN32)
+    CHECK((MaaWSGetApiFeatures() & (MAA_WS_FEATURE_PIPEWIRE_CACHE | MAA_WS_FEATURE_PROTECTED_CONTENT | MAA_WS_FEATURE_NATIVE_SAMPLE_AGE))
+          == MAA_WS_FEATURE_PROTECTED_CONTENT);
+#else
     CHECK(!(MaaWSGetApiFeatures() & (MAA_WS_FEATURE_PIPEWIRE_CACHE | MAA_WS_FEATURE_PROTECTED_CONTENT | MAA_WS_FEATURE_NATIVE_SAMPLE_AGE)));
+#endif
     CHECK(!MaaWSFrameGetSampleInfo(nullptr,nullptr));
     options.target = CaptureTarget::monitor("missing"); options.methods = MAA_WS_METHOD_GDI;
     auto handle = MaaWSManagerCreate(&options,&e);

@@ -394,6 +394,7 @@ struct TargetScreencapBase {
     MaaWSFrameInfo source_ {};
     uint64_t process_identity_ = 0, capture_session_ = 1, next_sample_ = 0;
     uint64_t native_sampled_at_ns_ = 0;
+    uint32_t protected_content_status_ = MAA_WS_PROTECTED_CONTENT_UNKNOWN;
     uint64_t replay_count_ = 0, invalidation_count_ = 0;
     bool diagnostics_ = false, cache_timeout_ = false;
     std::optional<CaptureFrame> cached_frame_;
@@ -652,6 +653,8 @@ static bool check_idle_refresh_replay() {
     }
     std::lock_guard lock(capture.capture_mutex_);
     const auto replay = capture.screencap();
+    if (first->sample.protected_content_status != MAA_WS_PROTECTED_CONTENT_UNKNOWN ||
+        (replay && replay->sample.protected_content_status != MAA_WS_PROTECTED_CONTENT_UNKNOWN)) return false;
     const bool reused = replay && !replay->image.empty() && replay->image.data[0] == 42 &&
         replay->sample.flags == MAA_WS_SAMPLE_REUSED && replay->sample.sample_id == first->sample.sample_id + 1 &&
         replay->sample.session_id == first->sample.session_id && replay->sample.sampled_at_ns >= first->sample.sampled_at_ns &&

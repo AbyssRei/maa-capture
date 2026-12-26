@@ -168,7 +168,9 @@ impl Manager {
         let data=unsafe{std::slice::from_raw_parts(i.data as *const u8,length)}.to_vec();
         let mut sample:MaaWSFrameSampleInfo=zero();sample.struct_size=size_of::<MaaWSFrameSampleInfo>() as u32;
         if let Some(query)=self.sample_query {if unsafe{query(guard.0,&mut sample)}==0{return None;}}
-        sample.protected_content_status=protected_content_status(sample.protected_content_status);
+        sample.protected_content_status = if self.features & FEATURE_PROTECTED_CONTENT_STATUS != 0 {
+            protected_content_status(sample.protected_content_status)
+        } else { 0 };
         Some(CaptureFrame{data,width:i.width,height:i.height,channels:i.channels,step:i.step,source,sample})
     }
     pub fn last_error(&self)->MaaWSError{let mut e:MaaWSError=zero();e.struct_size=size_of::<MaaWSError>() as u32;unsafe{MaaWSManagerGetLastError(self.require(),&mut e)};e}
@@ -194,6 +196,8 @@ mod abi4_tests {
         let cache=CapturePolicy{flags:CapturePolicy::PIPEWIRE_CACHE,..Default::default()};
         assert!(validate_policy(cache,0).is_err());
         assert!(validate_policy(cache,FEATURE_PIPEWIRE_CACHE).is_ok());
+        assert_eq!(protected_content_status(1),1);
+        assert_eq!(protected_content_status(2),2);
         assert_eq!(protected_content_status(3),0);
     }
 }

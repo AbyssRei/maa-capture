@@ -58,3 +58,11 @@ func TestRuntimeRejectsPipeWireCache(t *testing.T) {
 		t.Fatalf("expected PipeWire cache rejection, got %v", err)
 	}
 }
+
+func TestProtectedContentStatus(t *testing.T) {
+	for _, c := range []struct{ input, want uint32 }{{0, 0}, {1, 1}, {2, 2}, {99, 0}} {
+		if protectedContentStatus(FeatureProtectedContent, c.input) != c.want || protectedContentStatus(0, c.input) != 0 {
+			t.Fatalf("unexpected protected content status for %d", c.input)
+		}
+	}
+}

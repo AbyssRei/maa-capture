@@ -47,6 +47,7 @@ protected:
     // Set only by the Windows backends for the image returned by capture_image().
     uint64_t native_sampled_at_ns_ = 0;
     const bool cache_timeout_;
+    uint32_t protected_content_status_ = MAA_WS_PROTECTED_CONTENT_UNKNOWN;
     std::optional<CaptureFrame> cached_frame_;
     std::shared_ptr<PseudoMinimizeHelper> window_lifetime_;
     uint64_t replay_count_ = 0, invalidation_count_ = 0;

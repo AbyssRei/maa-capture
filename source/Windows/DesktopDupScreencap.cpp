@@ -386,6 +386,9 @@ std::optional<Image> DesktopDupScreencap::screencap_impl()
 
     Image mat = Image::wrap(texture_desc_.Height, texture_desc_.Width, 4, mapped.pData, mapped.RowPitch);
     auto image = mat.clone();
+    // The report belongs to this output sample, including when cropped later.
+    protected_content_status_ = frame_info.ProtectedContentMaskedOut
+        ? MAA_WS_PROTECTED_CONTENT_MASKED : MAA_WS_PROTECTED_CONTENT_NOT_REPORTED_MASKED;
     // Pointer-only updates report LastPresentTime == 0. Do not substitute
     // the mouse timestamp or carry over the preceding desktop present.
     LARGE_INTEGER frequency {};

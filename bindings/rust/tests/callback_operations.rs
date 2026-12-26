@@ -24,3 +24,11 @@ fn runtime_rejects_pipewire_cache() {
     let error = Manager::new(options).err().expect("unavailable PipeWire cache accepted");
     assert!(error.contains("PipeWire caching"), "{error}");
 }
+
+#[test]
+fn custom_protection_is_unknown() {
+    let mut m = manager();
+    assert!(m.register_custom("test", || Some(frame()), || {}).unwrap());
+    assert!(m.connect());
+    assert_eq!(m.screencap().unwrap().sample.protected_content_status, 0);
+}

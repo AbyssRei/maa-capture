@@ -14,6 +14,7 @@ try{
     assert(manager.connect());
     const first=manager.screencap();assert.deepEqual(first.image.data,Buffer.from([10,20,30]));assert.equal(first.source.source_key,'test');
     assert.equal(Number(first.sample.sample_id),0);assert.equal(Number(first.sample.sampled_at_ns),0);assert.equal(Number(first.sample.native_sampled_at_ns),0);assert.equal(first.sample.native_clock,0);assert.equal(first.sample.reserved,0);
+    assert.equal(first.sample.protected_content_status,0);assert.equal(first.sample.reserved2,0);
     manager.inactive();manager.inactive();assert.equal(stopped,1);
 }finally{manager.close();manager.close();}
 
@@ -101,6 +102,11 @@ console.log('Node.js ABI 4 OK');
 assert.throws(()=>new Manager({target:customTarget('test'),policy:{maxNativeSampleAgeNs:1n}}),/not available/);
 assert.throws(()=>new Manager({target:customTarget('test'),policy:{pipewireCache:true}}),/temporarily unavailable/);
 assert.throws(()=>new Manager({target:customTarget('test'),policy:{maxSampleAgeNs:Number.MAX_SAFE_INTEGER+1}}),/Unsafe integer/);
+const old=process.env.MAA_WS_ABI3_LIB;
+if(old){
+    const result=require('node:child_process').spawnSync(process.execPath,['-e',"const {Manager,customTarget}=require('./index'); new Manager({target:customTarget('test')})"],{cwd:__dirname,env:{...process.env,MAA_WS_LIB:old},encoding:'utf8'});
+    assert.notEqual(result.status,0);assert.match(result.stderr,/Expected ABI 4, got 3/);
+}
 const advanced=new Manager({target:customTarget('test'),policy:{connectTimeoutNs:1000000000n}});
 {
     const signal=advanced.cancellationHandle();
