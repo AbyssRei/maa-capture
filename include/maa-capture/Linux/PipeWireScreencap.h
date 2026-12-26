@@ -17,13 +17,13 @@
 //
 // 线程安全：init()/close()/screencap() 不可并发调用，但 screencap() 可以在
 // 与 init()/close() 不同的线程上执行——前提是调用方自行串行化。
-// 跨线程状态（latest_frame_、帧尺寸、frame_wanted_）遵循 pw_thread_loop 的
+// 跨线程状态（帧快照、协商格式、等待状态）遵循 pw_thread_loop 的
 // 纪律：消费侧代码持 loop 锁访问，回调运行在 loop 线程，持锁期间 loop 停摆。
-// 握手使用 pw_thread_loop_timed_wait()/pw_thread_loop_signal()。
+// 握手使用 pw_thread_loop_timed_wait_full()/pw_thread_loop_signal()。
 // ============================================================================
 
 // 注意：编译进库需要在 CMake 配置期找到 libpipewire-0.3 与 libdrm
-// （MWS_ENABLE_PIPEWIRE，默认 ON）；本头文件本身只要求 Linux 平台。
+// （目前仅供 MWS_BUILD_PIPEWIRE_TESTS 隔离构建使用）。
 
 #if !defined(__linux__)
 #error "PipeWireScreencap is Linux-only"
@@ -72,8 +72,10 @@ public:
     std::optional<Image> capture_image() override;
 
     void inactive() override;
+    bool validate_pending_frame(const CaptureFrame& frame) override;
 
 private:
+    friend struct PipeWireTestAccess;
     /* ---- Internal cleanup ---- */
     void close_internal();
 
@@ -89,9 +91,29 @@ private:
     static void pw_on_stream_process(void* data);
 
     /* ---- Frame processing ---- */
-    /* 需持 loop 锁调用: 置位 frame_wanted_ 等新帧, 超时取消请求 */
-    bool wait_for_frame_locked(int timeout_sec);
+    struct Format {
+        uint32_t width = 0, height = 0;
+        spa_video_format pixel = SPA_VIDEO_FORMAT_UNKNOWN;
+        // Compare pixel interpretation and layout, not cadence or SPA padding.
+        uint32_t flags = 0;
+        uint64_t modifier = 0;
+        uint32_t range = 0, matrix = 0, transfer = 0, primaries = 0, chroma = 0;
+        uint32_t interlace = 0, views = 0;
+        spa_video_multiview_mode view_mode {};
+        uint32_t view_flags = 0;
+        bool operator==(const Format&) const = default;
+    };
+    struct RawFrame {
+        Image image;
+        Format format;
+        uint64_t generation;
+    };
+    enum class Wait { Idle, Waiting, Ready, Timeout, Invalidated, Disconnected, Failed, Interrupted };
+    Wait wait_locked(bool negotiating);
+    void change_format(Format format);
+    void disconnect_stream();
     bool copy_raw_frame(const struct spa_buffer* spa_buf);
+    static void tag_buffer(void* data, struct pw_buffer* buffer);
 
     /* PipeWire state */
     int pipewire_fd_ = -1;
@@ -114,17 +136,15 @@ private:
     /* PipeWire stream hook (embedded, must outlive pw_stream_add_listener) */
     spa_hook stream_hook_ = { };
 
-    /* Negotiated frame dimensions (set by param_changed callback) */
-    int frame_width_ = 0;
-    int frame_height_ = 0;
-    /* Negotiated SPA video format */
-    enum spa_video_format frame_format_ = SPA_VIDEO_FORMAT_UNKNOWN;
+    // Loop-owned. Never acquire capture_mutex_ from a PipeWire callback.
+    Format format_;
+    uint64_t generation_ = 1;
+    bool terminal_ = false;
+    Wait wait_ = Wait::Idle;
+    std::optional<RawFrame> incoming_;
 
-    /* 最新一帧 (协商格式): 仅回调写入; 超时回退时交付它的转换结果 */
-    Image latest_frame_;
-    /* 帧请求握手: screencap 置位等帧, 回调拷贝成功后复位并 signal */
-    bool frame_wanted_ = false;
-    /* 连续帧超时计数: 静默死亡的 producer 无事件可依, 只能靠它兜底判定 */
+    // Capture thread only. Manager retains at most the latest published sample.
+    uint64_t published_generation_ = 0;
     int frame_timeout_count_ = 0;
 };
 

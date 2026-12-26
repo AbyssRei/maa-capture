@@ -58,6 +58,20 @@ ScreencapMgr::ScreencapMgr(CaptureOptions options) : options_(std::move(options)
     if (!validate_options(options_, error_)) throw std::invalid_argument(error_.message);
 }
 ScreencapMgr::~ScreencapMgr() { try { inactive(); } catch (...) {} }
+// PipeWire may renegotiate or lose its source while a candidate is being
+// copied or unbound. Recheck the backend token at the commit point.
+static bool ready_to_commit(ScreencapBase& unit, const CaptureFrame& frame,
+                            const CaptureOperation& operation, MaaWSError& error)
+{
+    if (frame.source.method != MAA_WS_METHOD_PIPEWIRE) return true;
+    if (!unit.validate_pending_frame(frame)) {
+        error = unit.last_error();
+        error.stage = operation.stage;
+        return false;
+    }
+    return operation.accepts(frame, error);
+}
+
 std::shared_ptr<CaptureOperation> ScreencapMgr::begin_operation(uint32_t stage) {
     auto operation = std::make_shared<CaptureOperation>();
     operation->stage = stage; operation->policy_flags = options_.policy.flags; operation->max_sample_age_ns = options_.policy.max_sample_age_ns;
@@ -271,7 +285,8 @@ bool ScreencapMgr::connect() {
         }
         if (trial_duration) *trial_duration = std::chrono::steady_clock::now() - start;
         if (!attempt.unbind(!frame)) frame.reset();
-        if (frame && !operation->check(error_, frame->source.method)) frame.reset();
+        if (frame && (!operation->check(error_, frame->source.method) ||
+                      !ready_to_commit(*unit, *frame, *operation, error_))) frame.reset();
         if (frame && !trial_duration) {
             attempt.commit(std::move(selected_name), std::move(*frame));
             return true;
@@ -354,6 +369,12 @@ std::optional<CaptureFrame> ScreencapMgr::screencap() {
         return {};
     }
     if (!frame) return {};
+    if (!ready_to_commit(*selected_, *frame, *operation, error_)) {
+        // Validation can block on the stream lock. Check the actual operation,
+        // not a provider error code, before deciding to release the session.
+        if (!operation->check(error_, frame->source.method)) stop_selected(MAA_WS_STAGE_CAPTURE, true);
+        return {};
+    }
     frame->source.frame_id = ++next_frame_;
     frame->sample.delivered_at_ns = capture_clock_ns();
     if ((options_.policy.flags & MAA_WS_POLICY_DIAGNOSTICS) && (next_frame_ <= 4 || !(next_frame_ & (next_frame_ - 1))))

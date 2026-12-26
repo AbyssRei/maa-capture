@@ -152,7 +152,10 @@ std::optional<CaptureFrame> TargetScreencapBase::screencap() {
 #endif
     if (!detail::resolve_source(target_, source_, process_identity_, error_)) { invalidate_cache("source"); error_.method = method_; return {}; }
     const auto before = source_;
-    if (cached_frame_) {
+    // PipeWire resolves a static node descriptor (no pixel geometry). Its
+    // negotiated generation, not a comparison with 0x0, validates the sample.
+    const bool stream = method_ == MAA_WS_METHOD_PIPEWIRE;
+    if (cached_frame_ && !stream) {
         MaaWSError mismatch {};
         if (!detail::same_source(cached_frame_->source, before, mismatch)) invalidate_cache("layout");
     }
@@ -178,9 +181,10 @@ std::optional<CaptureFrame> TargetScreencapBase::screencap() {
             auto replay = *cached_frame_; replay.sample.flags = MAA_WS_SAMPLE_REUSED;
             MaaWSFrameInfo after {};
             if (validate_pending_frame(*cached_frame_) && detail::resolve_source(target_, after, process_identity_, error_)
-                && detail::same_source(before, after, error_) && detail::same_source(cached_frame_->source, after, error_)
+                && detail::same_source(before, after, error_) && (stream || detail::same_source(cached_frame_->source, after, error_))
                 && validate_pending_frame(*cached_frame_) && (!operation_ || operation_->accepts(replay,error_))) {
                 replay.image = replay.image.clone();
+                if (stream && !validate_pending_frame(replay)) { invalidate_cache("stream"); return {}; }
                 if (diagnostics_) {
                     const auto count = ++replay_count_;
                     if (count <= 4 || !(count & (count - 1))) LogDebug << "event=cache_replay method=" << method_ << " sample=" << replay.sample.sample_id
@@ -209,7 +213,12 @@ std::optional<CaptureFrame> TargetScreencapBase::screencap() {
     frame.sample = {sizeof(MaaWSFrameSampleInfo), MAA_WS_SAMPLE_NEW, ++next_sample_, source_.timestamp_ns, 0, capture_session_,
                     native_sampled_at_ns_, native_sampled_at_ns_ ? MAA_WS_NATIVE_CLOCK_WINDOWS_QPC : MAA_WS_NATIVE_CLOCK_UNKNOWN, 0};
     if (operation_ && !operation_->accepts(frame,error_)) return {};
-    if (cache_timeout_) { cached_frame_ = frame; cached_frame_->image = frame.image.clone(); }
+    if (cache_timeout_) {
+        auto copy = frame;
+        copy.image = frame.image.clone();
+        if (stream && !validate_pending_frame(frame)) { invalidate_cache("stream"); return {}; }
+        cached_frame_ = std::move(copy);
+    }
     return frame;
 }
 }
