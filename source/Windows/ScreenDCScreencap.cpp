@@ -1,5 +1,6 @@
 #include "maa-capture/Windows/ScreenDCScreencap.h"
 
+#include "GdiBitmap.hpp"
 #include "maa-capture/Windows/ForegroundUtils.h"
 #include "maa-capture/Windows/HwndUtils.hpp"
 #include "maa-capture/Logger.h"
@@ -48,60 +49,37 @@ std::optional<Image> ScreenDCScreencap::capture_image()
         return std::nullopt;
     }
 
-    HDC screen_dc = nullptr;
-    HDC mem_dc = nullptr;
-    HBITMAP bitmap = nullptr;
-    HGDIOBJ old_obj = nullptr;
-
-    OnScopeLeave([&]() {
-        if (old_obj) {
-            SelectObject(mem_dc, old_obj);
-        }
-        if (bitmap) {
-            DeleteObject(bitmap);
-        }
-        if (mem_dc) {
-            DeleteDC(mem_dc);
-        }
-        if (screen_dc) {
-            ReleaseDC(nullptr, screen_dc);
-        }
-    });
-
     // 获取屏幕DC
-    screen_dc = GetDC(nullptr);
+    HDC screen_dc = GetDC(nullptr);
     if (!screen_dc) {
         LogError << "GetDC failed, error code: " << GetLastError();
         return std::nullopt;
     }
 
-    mem_dc = CreateCompatibleDC(screen_dc);
-    if (!mem_dc) {
+    OnScopeLeave([&]() { ReleaseDC(nullptr, screen_dc); });
+    detail::GdiBitmap capture;
+    capture.dc = CreateCompatibleDC(screen_dc);
+    if (!capture.dc) {
         LogError << "CreateCompatibleDC failed, error code: " << GetLastError();
         return std::nullopt;
     }
 
-    bitmap = CreateCompatibleBitmap(screen_dc, width, height);
-    if (!bitmap) {
+    capture.bitmap = CreateCompatibleBitmap(screen_dc, width, height);
+    if (!capture.bitmap) {
         LogError << "CreateCompatibleBitmap failed, error code: " << GetLastError();
         return std::nullopt;
     }
 
-    old_obj = SelectObject(mem_dc, bitmap);
-    if (!old_obj) {
-        LogError << "SelectObject failed, error code: " << GetLastError();
-        return std::nullopt;
-    }
+    if (!capture.select(error_, method_)) return std::nullopt;
 
     // 从屏幕DC复制客户区内容
-    if (!BitBlt(mem_dc, 0, 0, width, height, screen_dc, client_top_left.x, client_top_left.y, SRCCOPY)) {
+    if (!BitBlt(capture.dc, 0, 0, width, height, screen_dc, client_top_left.x, client_top_left.y, SRCCOPY)) {
         LogError << "BitBlt failed, error code: " << GetLastError();
         return std::nullopt;
     }
 
     // Read a top-down 32-bit DIB. DDB storage order/format is not an image contract.
-    SelectObject(mem_dc, old_obj);
-    old_obj = nullptr;
+    if (!capture.deselect(error_, method_)) return std::nullopt;
     BITMAPINFO bmi {};
     bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
     bmi.bmiHeader.biWidth = width;
@@ -110,7 +88,7 @@ std::optional<Image> ScreenDCScreencap::capture_image()
     bmi.bmiHeader.biBitCount = 32;
     bmi.bmiHeader.biCompression = BI_RGB;
     Image mat(height, width, 4);
-    if (GetDIBits(mem_dc, bitmap, 0, height, mat.data, &bmi, DIB_RGB_COLORS) != height) {
+    if (GetDIBits(capture.dc, capture.bitmap, 0, height, mat.data, &bmi, DIB_RGB_COLORS) != height) {
         error_ = capture_error(MAA_WS_CAPTURE_FAILED, MAA_WS_STAGE_CAPTURE, "GetDIBits failed", method_, GetLastError(), "Win32");
         return std::nullopt;
     }

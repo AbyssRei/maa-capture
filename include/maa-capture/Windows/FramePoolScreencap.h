@@ -52,6 +52,8 @@ private:
     struct Worker;
     std::unique_ptr<Worker> worker_;
     std::optional<Image> capture_on_worker();
+    std::optional<Image> read_frame_on_worker();
+    bool report_closed_item();
     bool init();
     bool init_texture(winrt::com_ptr<ID3D11Texture2D> raw_texture);
     void uninit();

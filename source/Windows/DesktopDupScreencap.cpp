@@ -6,6 +6,13 @@
 
 MWS_NS_BEGIN
 
+namespace {
+bool duplication_session_lost(HRESULT error) {
+    return error == DXGI_ERROR_ACCESS_LOST || error == DXGI_ERROR_DEVICE_REMOVED ||
+        error == DXGI_ERROR_DEVICE_RESET || error == DXGI_ERROR_DEVICE_HUNG;
+}
+}
+
 DesktopDupScreencap::~DesktopDupScreencap()
 {
     uninit();
@@ -16,7 +23,6 @@ std::optional<Image> DesktopDupScreencap::capture_image()
     // 初始化 D3D 设备和 DXGI 工厂（只需要初始化一次）
     if (!dxgi_factory_) {
         if (!init()) {
-            LogError << "failed to init_d3d_device";
             uninit();
             return std::nullopt;
         }
@@ -40,6 +46,8 @@ std::optional<Image> DesktopDupScreencap::capture_image()
                 }
             }
             if (operation_ && !operation_->check(error_,method_)) return {};
+            // Retry blank samples, not a failed DXGI operation.
+            if (!opt) return std::nullopt;
             LogWarn << "blank image, continue";
         }
     }
@@ -67,14 +75,15 @@ bool DesktopDupScreencap::ensure_output_for_monitor()
     }
     if (target_monitor == current_monitor_ && dxgi_dup_ && output_layout_ == source_.layout_before) return true;
     uninit();
-    if (!init_dxgi_factory() || !find_output_by_monitor(target_monitor)) {
-        error_ = capture_error(MAA_WS_TARGET_NOT_FOUND, MAA_WS_STAGE_CAPTURE, "Requested DXGI output is absent", method_);
-        return false;
-    }
+    if (!init_dxgi_factory() || !find_output_by_monitor(target_monitor)) return false;
     DXGI_OUTPUT_DESC desc {};
     const auto hr = dxgi_output_->GetDesc(&desc);
-    if (FAILED(hr) || desc.Monitor != target_monitor || !desc.AttachedToDesktop) {
-        error_ = capture_error(MAA_WS_SOURCE_MISMATCH, MAA_WS_STAGE_CAPTURE, "DXGI output differs from resolved target", method_, hr, "HRESULT");
+    if (FAILED(hr)) {
+        error_ = capture_error(MAA_WS_CAPTURE_FAILED, MAA_WS_STAGE_CAPTURE, "IDXGIOutput1::GetDesc failed", method_, hr, "HRESULT");
+        return false;
+    }
+    if (desc.Monitor != target_monitor || !desc.AttachedToDesktop) {
+        error_ = capture_error(MAA_WS_SOURCE_MISMATCH, MAA_WS_STAGE_CAPTURE, "DXGI output differs from resolved target", method_);
         return false;
     }
     if (desc.Rotation != DXGI_MODE_ROTATION_IDENTITY && desc.Rotation != DXGI_MODE_ROTATION_UNSPECIFIED) {
@@ -114,6 +123,7 @@ bool DesktopDupScreencap::init_d3d_device()
         nullptr,
         &d3d_context_);
     if (FAILED(ret)) {
+        error_ = capture_error(MAA_WS_CAPTURE_FAILED, MAA_WS_STAGE_CAPTURE, "D3D11CreateDevice failed", method_, ret, "HRESULT");
         LogError << "D3D11CreateDevice failed" << VAR(ret);
         return false;
     }
@@ -124,7 +134,8 @@ bool DesktopDupScreencap::init_dxgi_factory()
 {
     HRESULT ret = CreateDXGIFactory1(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(&dxgi_factory_));
     if (FAILED(ret)) {
-        LogError << "CreateDXGIFactory failed" << VAR(ret);
+        error_ = capture_error(MAA_WS_CAPTURE_FAILED, MAA_WS_STAGE_CAPTURE, "CreateDXGIFactory1 failed", method_, ret, "HRESULT");
+        LogError << "CreateDXGIFactory1 failed" << VAR(ret);
         return false;
     }
     return true;
@@ -132,15 +143,16 @@ bool DesktopDupScreencap::init_dxgi_factory()
 
 bool DesktopDupScreencap::find_output_by_monitor(HMONITOR monitor)
 {
-    HRESULT ret = S_OK;
+    MaaWSError description_error {};
 
     // 遍历所有适配器，找到包含目标显示器的输出
     for (UINT adapter_index = 0;; ++adapter_index) {
         IDXGIAdapter* adapter = nullptr;
-        ret = dxgi_factory_->EnumAdapters(adapter_index, &adapter);
+        HRESULT ret = dxgi_factory_->EnumAdapters(adapter_index, &adapter);
+        if (ret == DXGI_ERROR_NOT_FOUND) break;
         if (FAILED(ret)) {
-            // 没有更多适配器了
-            break;
+            error_ = capture_error(MAA_WS_CAPTURE_FAILED, MAA_WS_STAGE_CAPTURE, "IDXGIFactory1::EnumAdapters failed", method_, ret, "HRESULT");
+            return false;
         }
 
         // 使用 OnScopeLeave 确保 adapter 在作用域结束时被释放（除非被赋值给成员变量）
@@ -155,9 +167,10 @@ bool DesktopDupScreencap::find_output_by_monitor(HMONITOR monitor)
         for (UINT output_index = 0;; ++output_index) {
             IDXGIOutput* output = nullptr;
             ret = adapter->EnumOutputs(output_index, &output);
+            if (ret == DXGI_ERROR_NOT_FOUND) break;
             if (FAILED(ret)) {
-                // 没有更多输出了
-                break;
+                error_ = capture_error(MAA_WS_CAPTURE_FAILED, MAA_WS_STAGE_CAPTURE, "IDXGIAdapter::EnumOutputs failed", method_, ret, "HRESULT");
+                return false;
             }
 
             // 使用 OnScopeLeave 确保 output 在作用域结束时被释放（除非被赋值给成员变量）
@@ -171,11 +184,18 @@ bool DesktopDupScreencap::find_output_by_monitor(HMONITOR monitor)
             // 获取输出的描述信息
             DXGI_OUTPUT_DESC output_desc;
             ret = output->GetDesc(&output_desc);
-            if (SUCCEEDED(ret) && output_desc.Monitor == monitor) {
+            if (FAILED(ret)) {
+                if (!description_error.code) {
+                    description_error = capture_error(MAA_WS_CAPTURE_FAILED, MAA_WS_STAGE_CAPTURE, "IDXGIOutput::GetDesc failed during enumeration", method_, ret, "HRESULT");
+                }
+                continue;
+            }
+            if (output_desc.Monitor == monitor) {
                 // 找到匹配的显示器，通过 QueryInterface 获取 IDXGIOutput1
                 IDXGIOutput1* output1 = nullptr;
                 ret = output->QueryInterface(__uuidof(IDXGIOutput1), reinterpret_cast<void**>(&output1));
                 if (FAILED(ret) || !output1) {
+                    error_ = capture_error(MAA_WS_CAPTURE_FAILED, MAA_WS_STAGE_CAPTURE, "QueryInterface IDXGIOutput1 failed", method_, ret, "HRESULT");
                     LogError << "QueryInterface IDXGIOutput1 failed" << VAR(ret);
                     return false;
                 }
@@ -188,6 +208,9 @@ bool DesktopDupScreencap::find_output_by_monitor(HMONITOR monitor)
         }
     }
 
+    // An unreadable output might have been the target.
+    error_ = description_error.code ? description_error
+        : capture_error(MAA_WS_TARGET_NOT_FOUND, MAA_WS_STAGE_CAPTURE, "Requested DXGI output is absent", method_);
     return false;
 }
 
@@ -207,6 +230,7 @@ bool DesktopDupScreencap::init_texture(ID3D11Texture2D* raw_texture)
     LogFunc;
 
     if (!d3d_device_ || !raw_texture) {
+        error_ = capture_error(MAA_WS_CAPTURE_FAILED, MAA_WS_STAGE_CAPTURE, "DXGI staging texture requires a device and source texture", method_);
         LogError << "handle is null" << VAR_VOIDP(d3d_device_) << VAR_VOIDP(raw_texture);
         return false;
     }
@@ -220,6 +244,7 @@ bool DesktopDupScreencap::init_texture(ID3D11Texture2D* raw_texture)
 
     HRESULT ret = d3d_device_->CreateTexture2D(&texture_desc_, NULL, &readable_texture_);
     if (FAILED(ret)) {
+        error_ = capture_error(MAA_WS_CAPTURE_FAILED, MAA_WS_STAGE_CAPTURE, "CreateTexture2D failed for DXGI staging texture", method_, ret, "HRESULT");
         LogError << "CreateTexture2D failed" << VAR(ret);
         return false;
     }
@@ -268,6 +293,7 @@ void DesktopDupScreencap::uninit()
 std::optional<Image> DesktopDupScreencap::screencap_impl()
 {
     if (!d3d_context_ || !dxgi_dup_) {
+        error_ = capture_error(MAA_WS_CAPTURE_FAILED, MAA_WS_STAGE_CAPTURE, "DXGI capture requires a context and duplication session", method_);
         LogError << "handle is null" << VAR_VOIDP(d3d_context_) << VAR_VOIDP(dxgi_dup_);
         return std::nullopt;
     }
@@ -286,6 +312,7 @@ std::optional<Image> DesktopDupScreencap::screencap_impl()
     } while (ret == DXGI_ERROR_WAIT_TIMEOUT);
     if (operation_ && !operation_->check(error_,method_)) {
         if (SUCCEEDED(ret)) { dxgi_dup_->ReleaseFrame(); if (desktop_resource) desktop_resource->Release(); }
+        else if (duplication_session_lost(ret)) uninit();
         return {};
     }
     if (ret == DXGI_ERROR_ACCESS_LOST) {
@@ -295,14 +322,23 @@ std::optional<Image> DesktopDupScreencap::screencap_impl()
         return std::nullopt;
     }
     if (FAILED(ret)) {
-        if (ret == DXGI_ERROR_WAIT_TIMEOUT && FAILED(d3d_device_->GetDeviceRemovedReason())) {
-            error_ = capture_error(MAA_WS_CAPTURE_FAILED,MAA_WS_STAGE_CAPTURE,"DXGI device was lost",method_,d3d_device_->GetDeviceRemovedReason(),"HRESULT");
-            uninit(); return {};
+        if (ret == DXGI_ERROR_WAIT_TIMEOUT) {
+            const auto removed = d3d_device_->GetDeviceRemovedReason();
+            if (FAILED(removed)) {
+                error_ = capture_error(MAA_WS_CAPTURE_FAILED, MAA_WS_STAGE_CAPTURE, "DXGI device was lost", method_, removed, "HRESULT");
+                uninit();
+                return {};
+            }
         }
         error_ = capture_error(ret == DXGI_ERROR_WAIT_TIMEOUT ? MAA_WS_TIMEOUT : MAA_WS_CAPTURE_FAILED, MAA_WS_STAGE_CAPTURE, "AcquireNextFrame failed", method_, ret, "HRESULT");
+        if (duplication_session_lost(ret)) uninit();
         LogError << "AcquireNextFrame failed" << VAR(ret);
         return std::nullopt;
     }
+    // Run after the acquired resource and frame guards, not while they still
+    // depend on the old duplication and device.
+    bool reset_session = false;
+    OnScopeLeave([&]() { if (reset_session) uninit(); });
     OnScopeLeave([&]() {
         dxgi_dup_->ReleaseFrame();
 
@@ -312,9 +348,14 @@ std::optional<Image> DesktopDupScreencap::screencap_impl()
         }
     });
 
+    if (!desktop_resource) {
+        error_ = capture_error(MAA_WS_CAPTURE_FAILED, MAA_WS_STAGE_CAPTURE, "AcquireNextFrame returned no desktop resource", method_);
+        return std::nullopt;
+    }
     ID3D11Texture2D* raw_texture = nullptr;
     ret = desktop_resource->QueryInterface(__uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&raw_texture));
-    if (FAILED(ret)) {
+    if (FAILED(ret) || !raw_texture) {
+        error_ = capture_error(MAA_WS_CAPTURE_FAILED, MAA_WS_STAGE_CAPTURE, "QueryInterface ID3D11Texture2D failed", method_, ret, "HRESULT");
         LogError << "QueryInterface ID3D11Texture2D failed" << VAR(ret);
         return std::nullopt;
     }
@@ -337,6 +378,7 @@ std::optional<Image> DesktopDupScreencap::screencap_impl()
     if (FAILED(ret)) {
         LogError << "Map failed" << VAR(ret);
         error_ = capture_error(MAA_WS_CAPTURE_FAILED,MAA_WS_STAGE_CAPTURE,"DXGI texture map failed",method_,ret,"HRESULT");
+        reset_session = duplication_session_lost(ret);
         return std::nullopt;
     }
     OnScopeLeave([&]() { d3d_context_->Unmap(readable_texture_, 0); });

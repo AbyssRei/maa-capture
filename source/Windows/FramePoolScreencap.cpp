@@ -10,7 +10,7 @@
 #include <winrt/Windows.Security.Authorization.AppCapabilityAccess.h>
 
 #include <thread>
-#include <condition_variable>
+#include <cstdio>
 #include <future>
 #include <mutex>
 #include <roapi.h>
@@ -25,6 +25,35 @@ MaaWSError framepool_error(const char* message, HRESULT code) {
     return capture_error(code == E_ACCESSDENIED ? MAA_WS_PERMISSION_DENIED : MAA_WS_CAPTURE_FAILED,
         MAA_WS_STAGE_CAPTURE, message, MAA_WS_METHOD_FRAMEPOOL, code, "HRESULT");
 }
+MaaWSError framepool_win32_error(const char* message, DWORD code) {
+    return capture_error(MAA_WS_CAPTURE_FAILED, MAA_WS_STAGE_CAPTURE, message, MAA_WS_METHOD_FRAMEPOOL,
+        code, code ? "Win32" : "");
+}
+
+bool query_framepool_bounds(HWND hwnd, RECT& bounds, MaaWSError& error) {
+    const auto dwm = DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &bounds, sizeof(bounds));
+    if (SUCCEEDED(dwm)) return true;
+    SetLastError(ERROR_SUCCESS);
+    if (GetWindowRect(hwnd, &bounds)) return true;
+    const auto fallback = GetLastError();
+    // One native code fits the public error. Keep the other cause in the message.
+    char message[128];
+    std::snprintf(message, sizeof(message), "FramePool bounds failed (DwmGetWindowAttribute: 0x%08lX; GetWindowRect: %lu)",
+        static_cast<unsigned long>(dwm), static_cast<unsigned long>(fallback));
+    error = fallback ? framepool_win32_error(message, fallback) : framepool_error(message, dwm);
+    return false;
+}
+
+void pump_framepool_messages() {
+    // WinRT control messages must run on the thread that created the item.
+    // Bound the batch so a busy queue cannot starve tasks, shutdown or frame deadlines.
+    MSG msg {};
+    for (unsigned i = 0; i < 32 && PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE); ++i) {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+}
+
 struct RefreshScope {
     bool& flag;
     explicit RefreshScope(bool& value) : flag(value) { flag = true; }
@@ -34,39 +63,72 @@ struct RefreshScope {
 
 struct FramePoolScreencap::Worker {
     using Task = std::packaged_task<std::optional<Image>()>;
+    struct WakeEvent {
+        HANDLE handle = CreateEventW(nullptr, FALSE, FALSE, nullptr); // auto-reset
+        ~WakeEvent() { if (handle) CloseHandle(handle); }
+    } wake;
     std::mutex mutex;
-    std::condition_variable ready;
     std::optional<Task> pending;
+    bool initialized_ok = false;
+    // Destroyed first: join before the event, mutex, or pending task is destroyed.
     std::jthread thread;
     explicit Worker(FramePoolScreencap* owner) {
+        if (!wake.handle) {
+            owner->error_ = framepool_win32_error("FramePool worker CreateEventW failed", GetLastError());
+            return;
+        }
         std::promise<void> initialized;
         auto started = initialized.get_future();
         thread = std::jthread([this, owner, init = std::move(initialized)](std::stop_token stop) mutable {
             const auto hr = RoInitialize(RO_INIT_MULTITHREADED);
-            if (FAILED(hr)) { init.set_exception(std::make_exception_ptr(winrt::hresult_error(hr))); return; }
+            if (FAILED(hr)) {
+                owner->error_ = framepool_error("FramePool worker RoInitialize failed", hr);
+                init.set_value();
+                return;
+            }
+            SetLastError(ERROR_SUCCESS);
             auto old = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            if (!old) {
+                owner->error_ = framepool_win32_error("FramePool worker SetThreadDpiAwarenessContext failed", GetLastError());
+                RoUninitialize();
+                init.set_value();
+                return;
+            }
+            initialized_ok = true;
             init.set_value();
+            bool wait_failed = false;
             for (;;) {
-                std::unique_lock lock(mutex);
-                const auto requested = [&] { return stop.stop_requested() || pending.has_value(); };
-                if (owner->cache_timeout_) ready.wait_for(lock, std::chrono::milliseconds(4), requested);
-                else ready.wait(lock, requested);
-                if (stop.stop_requested() && !pending) break;
-                if (!pending) {
-                    lock.unlock();
-                    // Only this backend's worker touches WinRT resources. Use
-                    // try_lock: a host capture may hold capture_mutex_ while
-                    // waiting for its queued worker operation.
-                    std::unique_lock capture_lock(owner->capture_mutex_, std::try_to_lock);
-                    if (capture_lock && owner->cache_timeout_ && owner->cached_frame_ && owner->frame_ready_ && owner->frame_ready_->exchange(false)) {
-                        RefreshScope refresh(owner->refreshing_cache_);
-                        try { owner->TargetScreencapBase::screencap(); }
-                        catch (...) { try { owner->uninit(); } catch (...) {} }
-                    }
+                const DWORD result = MsgWaitForMultipleObjectsEx(1, &wake.handle,
+                    owner->cache_timeout_ ? 4 : INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+                if (result == WAIT_FAILED) {
+                    // Do not strand a caller with a queued task, even if the
+                    // message-aware wait fails. The fallback is only for this error path.
+                    const auto native = GetLastError();
+                    if (!wait_failed) LogWarn << "FramePool worker message wait failed" << VAR(native);
+                    std::this_thread::sleep_for(std::chrono::milliseconds(4));
+                }
+                wait_failed = result == WAIT_FAILED;
+                if (stop.stop_requested()) break;
+                // Even when a task and messages are both ready, dispatch a batch
+                // before capture starts. No task mutex is held while dispatching.
+                pump_framepool_messages();
+                std::optional<Task> task;
+                {
+                    std::lock_guard lock(mutex);
+                    task.swap(pending);
+                }
+                if (task) {
+                    (*task)(); // packaged_task transfers exceptions to the caller
                     continue;
                 }
-                Task task = std::move(*pending); pending.reset(); lock.unlock();
-                task(); // packaged_task transfers exceptions to the caller
+                // A host capture may hold capture_mutex_ while waiting for its
+                // request; never block the worker on background refresh.
+                std::unique_lock capture_lock(owner->capture_mutex_, std::try_to_lock);
+                if (capture_lock && owner->cache_timeout_ && owner->cached_frame_ && owner->frame_ready_ && owner->frame_ready_->exchange(false)) {
+                    RefreshScope refresh(owner->refreshing_cache_);
+                    try { owner->TargetScreencapBase::screencap(); }
+                    catch (...) { try { owner->uninit(); } catch (...) {} }
+                }
             }
             owner->uninit();
             winrt::clear_factory_cache();
@@ -75,11 +137,21 @@ struct FramePoolScreencap::Worker {
         });
         started.get();
     }
-    ~Worker() { thread.request_stop(); ready.notify_one(); }
+    ~Worker() {
+        if (thread.request_stop()) SetEvent(wake.handle);
+    }
     std::optional<Image> invoke(std::function<std::optional<Image>()> operation) {
         Task task(std::move(operation)); auto result = task.get_future();
-        { std::lock_guard lock(mutex); pending.emplace(std::move(task)); }
-        ready.notify_one(); return result.get();
+        {
+            std::lock_guard lock(mutex);
+            pending.emplace(std::move(task));
+            if (!SetEvent(wake.handle)) {
+                const auto native = GetLastError();
+                pending.reset();
+                winrt::throw_hresult(HRESULT_FROM_WIN32(native ? native : ERROR_GEN_FAILURE));
+            }
+        }
+        return result.get();
     }
 };
 FramePoolScreencap::FramePoolScreencap(CaptureTarget target, bool cache_timeout)
@@ -89,6 +161,11 @@ FramePoolScreencap::~FramePoolScreencap() { worker_.reset(); }
 std::optional<CaptureFrame> FramePoolScreencap::screencap() {
     std::lock_guard lock(capture_mutex_);
     auto frame = TargetScreencapBase::screencap();
+    // Recheck after the base transaction, which may have copied a cached frame.
+    if (frame && report_closed_item()) {
+        worker_->invoke([this]() -> std::optional<Image> { uninit(); return {}; });
+        frame.reset();
+    }
     foreground_error_ = error_; return frame;
 }
 bool FramePoolScreencap::validate_source() {
@@ -100,13 +177,10 @@ bool FramePoolScreencap::validate_pending_frame(const CaptureFrame& frame) {
     std::lock_guard lock(capture_mutex_);
     struct Report {FramePoolScreencap& owner;~Report(){if(!owner.refreshing_cache_)owner.foreground_error_=owner.error_;}} report{*this};
     if (!TargetScreencapBase::validate_pending_frame(frame)) return false;
-    if (source_closed_ && source_closed_->load()) {
-        error_ = capture_error(MAA_WS_TARGET_CHANGED, MAA_WS_STAGE_CAPTURE, "FramePool item closed before publication", method_); return false;
-    }
+    if (report_closed_item()) return false;
     RECT bounds {};
-    if (FAILED(DwmGetWindowAttribute(hwnd_, DWMWA_EXTENDED_FRAME_BOUNDS, &bounds, sizeof(bounds))) && !GetWindowRect(hwnd_, &bounds)) {
-        error_ = capture_error(MAA_WS_CAPTURE_FAILED, MAA_WS_STAGE_CAPTURE, "Cannot validate FramePool crop", method_, GetLastError(), "Win32"); return false;
-    }
+    const bool have_bounds = query_framepool_bounds(hwnd_, bounds, error_);
+    if (report_closed_item() || !have_bounds) return false;
     if (!EqualRect(&bounds, &captured_bounds_)) {
         error_ = capture_error(MAA_WS_LAYOUT_CHANGED, MAA_WS_STAGE_CAPTURE, "FramePool crop changed before publication", method_); return false;
     }
@@ -119,9 +193,21 @@ void FramePoolScreencap::inactive() {
     invalidate_session();
 }
 std::optional<Image> FramePoolScreencap::capture_image() {
+    // The base screencap transaction already holds this recursive mutex; direct
+    // calls to the backend also need to exclude the background cache refresh.
+    std::lock_guard lock(capture_mutex_);
+    struct Report {
+        FramePoolScreencap& owner;
+        ~Report() { if (!owner.refreshing_cache_) owner.foreground_error_ = owner.error_; }
+    } report{*this};
     try {
         if (refreshing_cache_) return capture_on_worker();
-        if (!worker_) worker_ = std::make_unique<Worker>(this);
+        error_ = capture_error(MAA_WS_OK, 0, "");
+        if (!worker_) {
+            auto worker = std::make_unique<Worker>(this);
+            if (!worker->initialized_ok) return std::nullopt;
+            worker_ = std::move(worker);
+        }
         return worker_->invoke([this] {
             // Catch an arrival that raced with the host's request before it
             // drains the old queue. It belongs to this already validated
@@ -141,10 +227,16 @@ std::optional<Image> FramePoolScreencap::capture_image() {
     }
 }
 
+bool FramePoolScreencap::report_closed_item() {
+    if (!source_closed_ || !source_closed_->load()) return false;
+    error_ = capture_error(MAA_WS_TARGET_CHANGED, MAA_WS_STAGE_CAPTURE, "FramePool capture item closed before publication", method_);
+    return true;
+}
+
 std::optional<Image> FramePoolScreencap::capture_on_worker()
 {
     if (!hwnd_) {
-        LogError << "hwnd_ is nullptr";
+        error_ = capture_error(MAA_WS_TARGET_NOT_FOUND, MAA_WS_STAGE_CAPTURE, "FramePool has no window handle", method_);
         return std::nullopt;
     }
     if (!cap_frame_pool_) {
@@ -155,55 +247,75 @@ std::optional<Image> FramePoolScreencap::capture_on_worker()
         }
     }
 
-    // 检查窗口大小是否变化，如果变化则重新创建 frame pool
-    if (!check_and_handle_size_changed()) {
-        LogError << "check_and_handle_size_changed failed";
+    if (report_closed_item()) {
+        uninit();
         return std::nullopt;
     }
+    const bool size_ok = check_and_handle_size_changed();
+    if (report_closed_item()) {
+        uninit();
+        return std::nullopt;
+    }
+    if (!size_ok) return std::nullopt;
 
+    auto image = read_frame_on_worker();
+    pump_framepool_messages();
+    // Readback has released its native frame and unmapped the texture. Only
+    // now may we tear down the session, including any replayable sample.
+    if (report_closed_item()) {
+        uninit();
+        return std::nullopt;
+    }
+    return image;
+}
+
+std::optional<Image> FramePoolScreencap::read_frame_on_worker()
+{
     winrt::Windows::Graphics::Capture::Direct3D11CaptureFrame frame = nullptr;
 
     try {
-        if (refreshing_cache_) frame = cap_frame_pool_.TryGetNextFrame();
-        else {
-        // 先清空 FramePool 中可能残留的旧帧
-        for (unsigned drained = 0; drained < 16; ++drained) {
-            auto old_frame = cap_frame_pool_.TryGetNextFrame();
-            if (!old_frame) break;
-            old_frame.Close();
-            if (drained == 15) {
-                // A continuously refilling queue is not a no-update timeout;
-                // never mask it with a replay or spin without a bound.
-                error_ = capture_error(MAA_WS_CAPTURE_FAILED, MAA_WS_STAGE_CAPTURE, "FramePool queue did not drain within its frame budget", method_);
-                uninit(); return {};
-            }
-        }
-
-        // 等待新帧到来
-        using namespace std::chrono_literals;
-        auto start_time = std::chrono::steady_clock::now();
-        while (duration_since(start_time) < 2000ms) {
-            if (operation_ && !operation_->check(error_,method_)) return {};
-            std::this_thread::sleep_for(2ms);
+        if (refreshing_cache_) {
             frame = cap_frame_pool_.TryGetNextFrame();
-            if (frame) {
-                break;
+        } else {
+            // Allow 16 queued samples plus one emptiness probe. A frame from
+            // that final probe is still queued, not a fresh sample to publish.
+            constexpr unsigned drain_budget = 16;
+            for (unsigned drained = 0; ; ++drained) {
+                if (operation_ && !operation_->check(error_, method_)) return {};
+                auto old_frame = cap_frame_pool_.TryGetNextFrame();
+                if (report_closed_item()) return std::nullopt;
+                if (!old_frame) break;
+                old_frame.Close();
+                if (report_closed_item()) return std::nullopt;
+                if (drained == drain_budget) {
+                    // A continuously refilling queue is not a replayable timeout.
+                    error_ = capture_error(MAA_WS_CAPTURE_FAILED, MAA_WS_STAGE_CAPTURE, "FramePool queue did not drain within its frame budget", method_);
+                    uninit(); return {};
+                }
+            }
+
+            using namespace std::chrono_literals;
+            auto start_time = std::chrono::steady_clock::now();
+            while (duration_since(start_time) < 2000ms) {
+                if (operation_ && !operation_->check(error_,method_)) return {};
+                MsgWaitForMultipleObjectsEx(0, nullptr, 2, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+                pump_framepool_messages();
+                if (report_closed_item()) return std::nullopt;
+                frame = cap_frame_pool_.TryGetNextFrame();
+                if (report_closed_item()) return std::nullopt;
+                if (frame) break;
             }
         }
-        }
-    }
-    catch (const winrt::hresult_error& e) {
+    } catch (const winrt::hresult_error& e) {
+        if (report_closed_item()) return std::nullopt;
         LogError << "Failed to get frame" << VAR(e.code()) << VAR(winrt::to_string(e.message()));
         error_ = framepool_error("FramePool failed to get a frame", e.code());
         uninit();
         return std::nullopt;
     }
 
+    if (report_closed_item()) return std::nullopt;
     if (!frame) {
-        if (source_closed_ && source_closed_->load()) {
-            error_ = capture_error(MAA_WS_TARGET_CHANGED, MAA_WS_STAGE_CAPTURE, "FramePool capture item closed", method_);
-            uninit(); return {};
-        }
         const auto removed = d3d_device_->GetDeviceRemovedReason();
         if (FAILED(removed)) {
             error_ = capture_error(MAA_WS_CAPTURE_FAILED, MAA_WS_STAGE_CAPTURE, "FramePool device was lost", method_, removed, "HRESULT");
@@ -213,32 +325,45 @@ std::optional<Image> FramePoolScreencap::capture_on_worker()
         return std::nullopt;
     }
 
-    auto surface = frame.Surface();
-    const auto native_time = frame.SystemRelativeTime().count();
-    if (native_time <= native_sample_time_) {
-        error_ = capture_error(MAA_WS_TIMEOUT, MAA_WS_STAGE_CAPTURE, "FramePool had no newer native sample", method_); return {};
-    }
-    if (!surface) {
-        LogError << "frame.Surface() is null";
-        return std::nullopt;
-    }
-
-    auto access = surface.try_as<Windows::Graphics::DirectX::Direct3D11::IDirect3DDxgiInterfaceAccess>();
-    if (!access) {
-        LogError << "Failed to get IDirect3DDxgiInterfaceAccess";
-        return std::nullopt;
-    }
-
+    int64_t native_time;
+    // Keep the surface alive through the texture copy, as well as the frame.
+    decltype(frame.Surface()) surface{nullptr};
     winrt::com_ptr<ID3D11Texture2D> texture = nullptr;
-    HRESULT ret = access->GetInterface(winrt::guid_of<ID3D11Texture2D>(), texture.put_void());
-    if (FAILED(ret)) {
-        LogError << "GetInterface ID3D11Texture2D failed" << VAR(ret);
-        error_ = framepool_error("FramePool texture interface failed", ret);
+    const char* step = "FramePool Surface query failed";
+    winrt::Windows::Graphics::SizeInt32 content_size {};
+    try {
+        surface = frame.Surface();
+        if (!surface) {
+            error_ = capture_error(MAA_WS_CAPTURE_FAILED, MAA_WS_STAGE_CAPTURE, "FramePool frame has no surface", method_);
+            return std::nullopt;
+        }
+        step = "FramePool SystemRelativeTime failed";
+        native_time = frame.SystemRelativeTime().count();
+        if (native_time <= native_sample_time_) {
+            error_ = capture_error(MAA_WS_TIMEOUT, MAA_WS_STAGE_CAPTURE, "FramePool had no newer native sample", method_);
+            return std::nullopt;
+        }
+        step = "FramePool query for IDirect3DDxgiInterfaceAccess failed";
+        auto access = surface.as<Windows::Graphics::DirectX::Direct3D11::IDirect3DDxgiInterfaceAccess>();
+        const auto hr = access->GetInterface(winrt::guid_of<ID3D11Texture2D>(), texture.put_void());
+        if (FAILED(hr)) {
+            error_ = framepool_error("FramePool GetInterface for ID3D11Texture2D failed", hr);
+            return std::nullopt;
+        }
+        if (!texture) {
+            error_ = capture_error(MAA_WS_CAPTURE_FAILED, MAA_WS_STAGE_CAPTURE, "FramePool GetInterface returned no texture", method_);
+            return std::nullopt;
+        }
+        step = "FramePool ContentSize failed";
+        content_size = frame.ContentSize();
+    } catch (const winrt::hresult_error& e) {
+        error_ = framepool_error(step, e.code());
+        invalidate_session();
         return std::nullopt;
     }
 
-    D3D11_TEXTURE2D_DESC captured_desc {}; texture->GetDesc(&captured_desc);
-    const auto content_size = frame.ContentSize();
+    D3D11_TEXTURE2D_DESC captured_desc {};
+    texture->GetDesc(&captured_desc);
     if (content_size.Width != last_capture_size_.first || content_size.Height != last_capture_size_.second
         || content_size.Width <= 0 || content_size.Height <= 0
         || captured_desc.Width != UINT(content_size.Width) || captured_desc.Height != UINT(content_size.Height)) {
@@ -246,60 +371,61 @@ std::optional<Image> FramePoolScreencap::capture_on_worker()
         uninit(); return {};
     }
 
-    if (!readable_texture_ && !init_texture(texture)) {
-        LogError << "falied to init_texture";
+    if (!readable_texture_ && !init_texture(texture)) return std::nullopt;
+    if (!d3d_context_) {
+        error_ = capture_error(MAA_WS_CAPTURE_FAILED, MAA_WS_STAGE_CAPTURE, "FramePool readback requires a D3D11 device context", method_);
         return std::nullopt;
     }
     d3d_context_->CopyResource(readable_texture_.get(), texture.get());
 
-    D3D11_MAPPED_SUBRESOURCE mapped { 0 };
-    ret = d3d_context_->Map(readable_texture_.get(), 0, D3D11_MAP_READ, 0, &mapped);
-    if (FAILED(ret)) {
-        LogError << "Map failed" << VAR(ret);
-        error_ = framepool_error("FramePool texture mapping failed", ret);
+    D3D11_MAPPED_SUBRESOURCE mapped {};
+    const auto hr = d3d_context_->Map(readable_texture_.get(), 0, D3D11_MAP_READ, 0, &mapped);
+    if (FAILED(hr)) {
+        error_ = framepool_error("FramePool texture Map failed", hr);
         return std::nullopt;
     }
     OnScopeLeave([&]() { d3d_context_->Unmap(readable_texture_.get(), 0); });
+    if (!mapped.pData || mapped.RowPitch < uint64_t(texture_desc_.Width) * 4) {
+        error_ = capture_error(MAA_WS_CAPTURE_FAILED, MAA_WS_STAGE_CAPTURE, "FramePool Map returned invalid BGRA storage", method_);
+        return std::nullopt;
+    }
 
     Image raw = Image::wrap(texture_desc_.Height, texture_desc_.Width, 4, mapped.pData, mapped.RowPitch);
 
-    RECT client_rect = { 0 };
+    RECT client_rect {};
+    SetLastError(ERROR_SUCCESS);
     if (!GetClientRect(hwnd_, &client_rect)) {
-        LogError << "GetClientRect failed";
+        error_ = framepool_win32_error("GetClientRect failed for FramePool crop", GetLastError());
+        return std::nullopt;
+    }
+    const auto width = int64_t(client_rect.right) - client_rect.left;
+    const auto height = int64_t(client_rect.bottom) - client_rect.top;
+    if (width <= 0 || height <= 0) {
+        error_ = capture_error(MAA_WS_UNSUPPORTED_GEOMETRY, MAA_WS_STAGE_CAPTURE, "FramePool has an empty or invalid client area", method_);
         return std::nullopt;
     }
 
-    POINT client_top_left = { client_rect.left, client_rect.top };
-    if (!ClientToScreen(hwnd_, &client_top_left)) {
-        LogError << "ClientToScreen failed";
+    POINT client_origin { client_rect.left, client_rect.top };
+    SetLastError(ERROR_SUCCESS);
+    if (!ClientToScreen(hwnd_, &client_origin)) {
+        error_ = framepool_win32_error("ClientToScreen failed for FramePool crop", GetLastError());
         return std::nullopt;
     }
 
-    // 使用 DWM 实际可视帧边界，排除 GetWindowRect 中包含的不可见 DWM 阴影区域，
-    // 以正确计算 WGC 捕获画面中的边框偏移
-    RECT frame_rect = { 0 };
-    HRESULT hr = DwmGetWindowAttribute(hwnd_, DWMWA_EXTENDED_FRAME_BOUNDS, &frame_rect, sizeof(frame_rect));
-    if (FAILED(hr)) {
-        LogWarn << "DwmGetWindowAttribute failed, falling back to GetWindowRect" << VAR(hr);
-        if (!GetWindowRect(hwnd_, &frame_rect)) {
-            LogError << "GetWindowRect failed";
-            return std::nullopt;
-        }
+    RECT frame_rect {};
+    if (!query_framepool_bounds(hwnd_, frame_rect, error_)) return std::nullopt;
+    if (frame_rect.right <= frame_rect.left || frame_rect.bottom <= frame_rect.top) {
+        error_ = capture_error(MAA_WS_UNSUPPORTED_GEOMETRY, MAA_WS_STAGE_CAPTURE, "FramePool has empty or invalid frame bounds", method_);
+        return std::nullopt;
     }
-
-    int border_left = client_top_left.x - frame_rect.left;
-    int border_top = client_top_left.y - frame_rect.top;
-
-    int client_width = client_rect.right - client_rect.left;
-    int client_height = client_rect.bottom - client_rect.top;
-
-    if (border_left < 0 || border_top < 0 || border_left + client_width > raw.cols || border_top + client_height > raw.rows) {
+    const auto x = int64_t(client_origin.x) - frame_rect.left;
+    const auto y = int64_t(client_origin.y) - frame_rect.top;
+    if (x < 0 || y < 0 || x + width > raw.cols || y + height > raw.rows) {
         error_ = capture_error(MAA_WS_UNSUPPORTED_GEOMETRY, MAA_WS_STAGE_CAPTURE, "FramePool content bounds do not fit buffer", method_);
         return std::nullopt;
     }
 
-    Rect client_roi(border_left, border_top, client_width, client_height);
-    Image image = raw.roi(client_roi);
+    Image image = raw.roi(int(x), int(y), int(width), int(height));
 
     Image result = bgra_to_bgr(image);
     captured_bounds_ = frame_rect;
@@ -309,145 +435,91 @@ std::optional<Image> FramePoolScreencap::capture_on_worker()
 
 bool FramePoolScreencap::init()
 {
-    LogFunc;
-
-    if (!hwnd_) {
-        LogError << "hwnd_ is nullptr";
-        return false;
-    }
-
-    HRESULT ret = S_OK;
-
-    ret = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr,
-        D3D11_CREATE_DEVICE_BGRA_SUPPORT, nullptr, 0, D3D11_SDK_VERSION,
-        d3d_device_.put(), nullptr, d3d_context_.put());
-
-    if (FAILED(ret)) {
-        LogError << "D3D11CreateDeviceAndSwapChain failed" << VAR(ret);
-        error_ = framepool_error("FramePool device creation failed", ret);
-        return false;
-    }
-
+    using namespace winrt::Windows::Graphics::Capture;
+    const char* step = "FramePool D3D11CreateDevice failed";
     try {
-        auto activation_factory = winrt::get_activation_factory<winrt::Windows::Graphics::Capture::GraphicsCaptureItem>();
-        auto interop_factory = activation_factory.try_as<IGraphicsCaptureItemInterop>();
-        if (!interop_factory) {
-            LogError << "Failed to get IGraphicsCaptureItemInterop";
+        winrt::check_hresult(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr,
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT, nullptr, 0, D3D11_SDK_VERSION,
+            d3d_device_.put(), nullptr, d3d_context_.put()));
+        if (!d3d_device_ || !d3d_context_) {
+            error_ = capture_error(MAA_WS_CAPTURE_FAILED, MAA_WS_STAGE_CAPTURE, "FramePool D3D11CreateDevice returned no device or context", method_);
             return false;
         }
-        ret = interop_factory->CreateForWindow(
-            hwnd_,
-            winrt::guid_of<ABI::Windows::Graphics::Capture::IGraphicsCaptureItem>(),
-            winrt::put_abi(cap_item_));
-    }
-    catch (const winrt::hresult_error& e) {
-        LogError << "Failed to create GraphicsCaptureItem" << VAR(e.code()) << VAR(winrt::to_string(e.message()));
-        error_ = framepool_error("FramePool capture item creation failed", e.code());
-        return false;
-    }
-    if (FAILED(ret)) {
-        LogError << "CreateForWindow GraphicsCaptureItem failed" << VAR(ret);
-        error_ = framepool_error("FramePool window item creation failed", ret);
-        return false;
-    }
 
-    if (!cap_item_) {
-        LogError << "cap_item_ is null after CreateForWindow";
-        return false;
-    }
-    source_closed_ = std::make_shared<std::atomic_bool>(false);
-    closed_token_ = cap_item_.Closed([closed = source_closed_](auto&&, auto&&) { closed->store(true); });
+        step = "FramePool GraphicsCaptureItem activation failed";
+        auto factory = winrt::get_activation_factory<GraphicsCaptureItem>();
+        step = "FramePool query for IGraphicsCaptureItemInterop failed";
+        auto interop = factory.as<IGraphicsCaptureItemInterop>();
+        step = "FramePool CreateForWindow failed";
+        winrt::check_hresult(interop->CreateForWindow(hwnd_,
+            winrt::guid_of<ABI::Windows::Graphics::Capture::IGraphicsCaptureItem>(), winrt::put_abi(cap_item_)));
+        if (!cap_item_) {
+            error_ = capture_error(MAA_WS_CAPTURE_FAILED, MAA_WS_STAGE_CAPTURE, "FramePool CreateForWindow returned no capture item", method_);
+            return false;
+        }
+        step = "FramePool GraphicsCaptureItem::Closed registration failed";
+        auto closed = std::make_shared<std::atomic_bool>(false);
+        closed_token_ = cap_item_.Closed([closed](auto&&, auto&&) { closed->store(true); });
+        source_closed_ = std::move(closed);
 
-    auto item_size = cap_item_.Size();
-    if (item_size.Width <= 0 || item_size.Height <= 0) {
-        LogError << "Invalid capture item size" << VAR(item_size.Width) << VAR(item_size.Height);
-        return false;
-    }
+        step = "FramePool GraphicsCaptureItem::Size failed";
+        const auto item_size = cap_item_.Size();
+        if (item_size.Width <= 0 || item_size.Height <= 0) {
+            error_ = capture_error(MAA_WS_UNSUPPORTED_GEOMETRY, MAA_WS_STAGE_CAPTURE, "FramePool capture item has an invalid size", method_);
+            return false;
+        }
+        if (!IsWindow(hwnd_)) {
+            error_ = capture_error(MAA_WS_TARGET_CHANGED, MAA_WS_STAGE_CAPTURE, "FramePool window no longer exists", method_);
+            return false;
+        }
+        if (!IsWindowVisible(hwnd_)) {
+            error_ = capture_error(MAA_WS_CAPTURE_FAILED, MAA_WS_STAGE_CAPTURE, "FramePool window is not visible", method_);
+            return false;
+        }
 
-    if (!IsWindow(hwnd_) || !IsWindowVisible(hwnd_)) {
-        LogError << "Window is no longer valid or visible";
-        return false;
-    }
+        step = "FramePool query for IDXGIDevice failed";
+        auto dxgi_device = d3d_device_.as<IDXGIDevice>();
+        winrt::com_ptr<IInspectable> inspectable;
+        step = "FramePool CreateDirect3D11DeviceFromDXGIDevice failed";
+        winrt::check_hresult(CreateDirect3D11DeviceFromDXGIDevice(dxgi_device.get(), inspectable.put()));
+        if (!inspectable) {
+            error_ = capture_error(MAA_WS_CAPTURE_FAILED, MAA_WS_STAGE_CAPTURE, "FramePool device interop returned no object", method_);
+            return false;
+        }
+        step = "FramePool query for IDirect3DDevice failed";
+        auto interop_device = inspectable.as<winrt::Windows::Graphics::DirectX::Direct3D11::IDirect3DDevice>();
+        step = "FramePool CreateFreeThreaded failed";
+        cap_frame_pool_ = Direct3D11CaptureFramePool::CreateFreeThreaded(interop_device,
+            winrt::Windows::Graphics::DirectX::DirectXPixelFormat::B8G8R8A8UIntNormalized, 1, item_size);
+        if (!cap_frame_pool_) {
+            error_ = capture_error(MAA_WS_CAPTURE_FAILED, MAA_WS_STAGE_CAPTURE, "FramePool CreateFreeThreaded returned no pool", method_);
+            return false;
+        }
+        step = "FramePool FrameArrived registration failed";
+        auto ready = std::make_shared<std::atomic_bool>(false);
+        arrived_token_ = cap_frame_pool_.FrameArrived([ready](auto&&, auto&&) { ready->store(true); });
+        frame_ready_ = std::move(ready);
 
-    auto dxgi_device = d3d_device_.try_as<IDXGIDevice>();
-    if (!dxgi_device) {
-        LogError << "Failed to get IDXGIDevice";
-        return false;
-    }
-
-    winrt::com_ptr<IInspectable> inspectable = nullptr;
-    ret = CreateDirect3D11DeviceFromDXGIDevice(dxgi_device.get(), inspectable.put());
-    if (FAILED(ret)) {
-        LogError << "CreateDirect3D11DeviceFromDXGIDevice failed" << VAR(ret);
-        error_ = framepool_error("FramePool device interop failed", ret);
-        return false;
-    }
-
-    auto d3d_device_interop = inspectable.try_as<winrt::Windows::Graphics::DirectX::Direct3D11::IDirect3DDevice>();
-    if (!d3d_device_interop) {
-        LogError << "Failed to get IDirect3DDevice";
-        return false;
-    }
-
-    try {
-        cap_frame_pool_ = winrt::Windows::Graphics::Capture::Direct3D11CaptureFramePool::CreateFreeThreaded(
-            d3d_device_interop,
-            winrt::Windows::Graphics::DirectX::DirectXPixelFormat::B8G8R8A8UIntNormalized,
-            1,
-            cap_item_.Size());
-    }
-    catch (const winrt::hresult_error& e) {
-        LogError << "Direct3D11CaptureFramePool::Create failed" << VAR(e.code()) << VAR(winrt::to_string(e.message()));
-        error_ = framepool_error("FramePool creation failed", e.code());
-        return false;
-    }
-
-    if (!cap_frame_pool_) {
-        LogError << "Direct3D11CaptureFramePool::Create returned null";
-        return false;
-    }
-    frame_ready_ = std::make_shared<std::atomic_bool>(false);
-    arrived_token_ = cap_frame_pool_.FrameArrived([ready = frame_ready_](auto&&, auto&&) { ready->store(true); });
-
-    try {
+        step = "FramePool CreateCaptureSession failed";
         cap_session_ = cap_frame_pool_.CreateCaptureSession(cap_item_);
-    }
-    catch (const winrt::hresult_error& e) {
-        LogError << "CreateCaptureSession failed" << VAR(e.code()) << VAR(winrt::to_string(e.message()));
-        error_ = framepool_error("FramePool session creation failed", e.code());
-        return false;
-    }
-    if (!cap_session_) {
-        LogError << "CreateCaptureSession returned null";
-        return false;
-    }
+        if (!cap_session_) {
+            error_ = capture_error(MAA_WS_CAPTURE_FAILED, MAA_WS_STAGE_CAPTURE, "FramePool CreateCaptureSession returned no session", method_);
+            return false;
+        }
 
-    // 尝试关闭截图时的黄色边框（Windows 11 及部分 Win10 版本支持）
-    try_disable_border();
+        step = "FramePool capture session option query failed";
+        try_disable_border();
+        try_disable_cursor();
+        try_include_secondary_windows();
 
-    // 尝试关闭截图时的鼠标指针（Windows 10 2004 及以上支持）
-    try_disable_cursor();
-
-    // 尝试包含从属窗口（弹窗、工具提示等）
-    try_include_secondary_windows();
-
-    try {
+        step = "FramePool StartCapture failed";
         cap_session_.StartCapture();
-    }
-    catch (const winrt::hresult_error& e) {
-        LogError << "StartCapture failed" << VAR(e.code()) << VAR(winrt::to_string(e.message()));
-        error_ = framepool_error("FramePool session start failed", e.code());
+        last_capture_size_ = {item_size.Width, item_size.Height};
+        return true;
+    } catch (const winrt::hresult_error& e) {
+        error_ = framepool_error(step, e.code());
         return false;
     }
-
-    // 记录初始窗口大小
-    if (cap_item_) {
-        auto size = cap_item_.Size();
-        last_capture_size_.first = size.Width;
-        last_capture_size_.second = size.Height;
-    }
-
-    return true;
 }
 
 void FramePoolScreencap::uninit()
@@ -491,7 +563,8 @@ bool FramePoolScreencap::check_and_handle_size_changed()
     }
 
     if (!IsWindow(hwnd_)) {
-        LogError << "Window is no longer valid";
+        error_ = capture_error(MAA_WS_TARGET_CHANGED, MAA_WS_STAGE_CAPTURE, "FramePool window no longer exists", method_);
+        uninit();
         return false;
     }
 
@@ -505,7 +578,11 @@ bool FramePoolScreencap::check_and_handle_size_changed()
         uninit();
         return false;
     }
-    // 如果窗口大小没有变化，直接返回
+    if (current_size.Width <= 0 || current_size.Height <= 0) {
+        error_ = capture_error(MAA_WS_UNSUPPORTED_GEOMETRY, MAA_WS_STAGE_CAPTURE, "FramePool capture item resized to an invalid size", method_);
+        uninit();
+        return false;
+    }
     if (current_size.Width == last_capture_size_.first && current_size.Height == last_capture_size_.second) {
         return true;
     }
@@ -516,7 +593,7 @@ bool FramePoolScreencap::check_and_handle_size_changed()
     // 完全重新初始化以适应新的窗口大小
     uninit();
     if (!init()) {
-        LogError << "reinit failed after size change";
+        uninit();
         return false;
     }
 
@@ -528,7 +605,7 @@ bool FramePoolScreencap::init_texture(winrt::com_ptr<ID3D11Texture2D> raw_textur
     LogFunc;
 
     if (!d3d_device_ || !raw_texture) {
-        LogError << "handle is null";
+        error_ = capture_error(MAA_WS_CAPTURE_FAILED, MAA_WS_STAGE_CAPTURE, "FramePool staging requires a D3D11 device and source texture", method_);
         return false;
     }
 
@@ -542,7 +619,11 @@ bool FramePoolScreencap::init_texture(winrt::com_ptr<ID3D11Texture2D> raw_textur
     HRESULT ret = d3d_device_->CreateTexture2D(&texture_desc_, NULL, readable_texture_.put());
     if (FAILED(ret)) {
         LogError << "CreateTexture2D failed" << VAR(ret);
-        error_ = framepool_error("FramePool staging texture creation failed", ret);
+        error_ = framepool_error("FramePool CreateTexture2D failed for staging", ret);
+        return false;
+    }
+    if (!readable_texture_) {
+        error_ = capture_error(MAA_WS_CAPTURE_FAILED, MAA_WS_STAGE_CAPTURE, "FramePool CreateTexture2D returned no staging texture", method_);
         return false;
     }
 

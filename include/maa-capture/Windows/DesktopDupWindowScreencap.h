@@ -22,10 +22,6 @@ public:
 
 public: // from ScreencapBase
     virtual std::optional<Image> capture_image() override;
-
-private:
-    RECT get_window_client_rect_screen() const;
-    RECT get_output_desktop_coordinates() const;
 };
 
 MWS_NS_END
