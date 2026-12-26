@@ -8,23 +8,14 @@ import ctypes as C
 import json
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import tempfile
 import threading
 import time
 
-if not __debug__:
-    raise SystemExit("protocol checks require assertions")
-if len(sys.argv) != 4 or not all(Path(p).is_absolute() for p in sys.argv[1:]):
-    raise SystemExit("usage: regression.py ABS_PRODUCER ABS_LIBRARY ABS_BINDINGS")
-PRODUCER, LIBRARY, BINDINGS = sys.argv[1:]
-if not os.environ.get("DBUS_SESSION_BUS_ADDRESS"):
-    raise SystemExit("run with dbus-run-session -- python3 -B ...")
-sys.path.insert(0, BINDINGS)
-os.environ["MAA_WS_LIB"] = LIBRARY
-from maa_capture import _ffi as F, _loader
-from maa_capture._core import _new
+from diagnostics import bounded_log
 
 # Raw ABI constants: the generated ctypes module only exports layouts.
 TARGET_PIPEWIRE, PLATFORM_LINUX, SCOPE_SOURCE = 3, 4, 4
@@ -34,9 +25,9 @@ NEW, REUSED, CONNECT_PENDING = 1, 2, 4
 LAYOUT_CHANGED, TARGET_CHANGED, CAPTURE_FAILED = 8, 9, 13
 CANCELLED, DEADLINE_EXCEEDED, STALE = 15, 16, 17
 
-lib = _loader.load()
-assert lib.MaaWSGetAbiVersion() == 4
-assert lib.MaaWSManagerGetAvailableMethods() & METHOD_PIPEWIRE
+def client_ids(graph, pid):
+    return {item["id"] for item in graph if item["type"] == "PipeWire:Interface:Client"
+            and str(item["info"]["props"].get("pipewire.sec.pid")) == str(pid)}
 
 
 def wait_until(predicate, description, timeout=6):
@@ -52,20 +43,10 @@ def wait_until(predicate, description, timeout=6):
 class Scenario:
     def __init__(self, name):
         self.name = name
-        self.directory = Path(tempfile.mkdtemp(prefix="maa-pipewire-" + name + "-"))
-        print("SCENARIO", name, "logs:", self.directory, flush=True)
+        self.directory = Path(sys.argv[5])
         self.env = os.environ.copy()
-        self.env.update(XDG_RUNTIME_DIR=str(self.directory), PIPEWIRE_RUNTIME_DIR=str(self.directory),
-                        PIPEWIRE_REMOTE="pipewire-0", XDG_STATE_HOME=str(self.directory / "state"),
-                        XDG_CONFIG_HOME=str(self.directory / "config"),
-                        XDG_CACHE_HOME=str(self.directory / "cache"))
-        self.env.pop("DISPLAY", None)
-        self.env.pop("WAYLAND_DISPLAY", None)
         self.children = []
         self.manager = None
-        # The in-process native client must target the same private socket as the children.
-        for key in ("XDG_RUNTIME_DIR", "PIPEWIRE_RUNTIME_DIR", "PIPEWIRE_REMOTE"):
-            os.environ[key] = self.env[key]
         self.worker = None
 
     def start(self, name, args):
@@ -80,27 +61,50 @@ class Scenario:
 
     def lines(self):
         path = self.directory / "producer.log"
-        return path.read_text(errors="replace").splitlines() if path.exists() else []
+        if not path.exists():
+            return []
+        # Never infer a frame count from a truncated log.
+        with path.open("rb") as log:
+            data = log.read(64 * 1024 + 1)
+        if len(data) > 64 * 1024:
+            raise RuntimeError("producer control log exceeded 64 KiB")
+        return data.decode(errors="replace").splitlines()
 
     def alive(self, child):
         assert child.poll() is None, f"child exited {child.returncode}; logs: {self.directory}"
         return True
 
     def graph(self):
-        output = subprocess.check_output(["pw-dump"], env=self.env, timeout=3,
-                                         stderr=subprocess.STDOUT)
-        (self.directory / "graph.json").write_bytes(output)
-        return json.loads(output)
+        with (self.directory / "dump.log").open("ab") as log, tempfile.TemporaryFile() as output:
+            subprocess.run(["pw-dump"], env=self.env, timeout=3, stdout=output, stderr=log, check=True)
+            output.seek(0)
+            graph = json.load(output)
+        assert any(x["type"] == "PipeWire:Interface:Core" and
+                   str(x["info"]["props"].get("application.process.id")) == str(self.daemon.pid)
+                   for x in graph), "unexpected PipeWire server"
+        # Do not persist environment, machine identifiers or arbitrary metadata.
+        summary = []
+        for item in graph:
+            info = item.get("info") or {}
+            row = {k: info[k] for k in ("state", "input-node-id", "output-node-id") if k in info}
+            row.update(id=item["id"], type=item["type"])
+            summary.append(row)
+        (self.directory / "graph.json").write_text(json.dumps(summary, indent=2))
+        return graph
 
     def setup(self, fresh=False, age=0, timeout=0, wrong_order=False):
         self.daemon = self.start("pipewire", ["pipewire"])
-        wait_until(lambda: self.alive(self.daemon) and (self.directory / "pipewire-0").exists(),
+        wait_until(lambda: self.alive(self.daemon) and (self.directory / "pipewire-0").is_socket(),
                    "private PipeWire socket")
         self.policy = self.start("wireplumber", ["wireplumber", "-p", "policy"])
         def policy_ready():
             self.alive(self.policy)
             try:
-                return "wireplumber" in json.dumps(self.graph()).lower()
+                graph = self.graph()
+                clients = client_ids(graph, self.policy.pid)
+                return any(x["type"] == "PipeWire:Interface:Metadata" and
+                           x.get("props", {}).get("metadata.name") == "sm-settings" and
+                           x["props"].get("client.id") in clients for x in graph)
             except (subprocess.SubprocessError, json.JSONDecodeError):
                 return False
         wait_until(policy_ready, "WirePlumber policy")
@@ -126,9 +130,18 @@ class Scenario:
         assert self.manager, (error.code, error.message)
         assert lib.MaaWSManagerConnect(self.manager), self.error()
         def active_link():
-            return any(x.get("type") == "PipeWire:Interface:Link" and
-                       x.get("info", {}).get("output-node-id") == self.node and
-                       x["info"].get("state") == "active" for x in self.graph())
+            self.alive(self.policy)
+            self.alive(self.producer)
+            graph = self.graph()
+            nodes = {x["id"]: x["info"]["props"].get("client.id") for x in graph
+                     if x["type"] == "PipeWire:Interface:Node"}
+            assert nodes.get(self.node) in client_ids(graph, self.producer.pid), "unexpected video producer"
+            receivers = client_ids(graph, os.getpid())
+            return any(x["type"] == "PipeWire:Interface:Link" and
+                       x["info"]["output-node-id"] == self.node and
+                       nodes.get(x["info"]["input-node-id"]) in receivers and
+                       x["info"]["state"] == "active" for x in graph)
+        self.active_link = active_link
         wait_until(active_link, "active producer link")
 
     def error(self):
@@ -143,7 +156,8 @@ class Scenario:
         elapsed = time.monotonic() - started
         if not ok:
             assert not frame.value
-            result = {"error": self.error(), "elapsed": elapsed}
+            result = {"error": self.error(), "elapsed": elapsed,
+                      "children": [c.poll() for c in self.children]}
         else:
             assert frame.value
             try:
@@ -182,8 +196,10 @@ class Scenario:
                 result.append(exc)
         thread = threading.Thread(target=run, daemon=True)
         self.worker = thread
+        previous = lib.mws_test_pw_waits()
         thread.start()
-        time.sleep(0.25)
+        wait_until(lambda: lib.mws_test_pw_waits() != previous or not thread.is_alive(),
+                   "native frame wait", timeout=2)
         assert thread.is_alive(), "capture was not pending"
         return thread, result
 
@@ -197,6 +213,8 @@ class Scenario:
         return results[0]
 
     def event(self, event):
+        count = lib.mws_test_pw_disconnects if event == "server" else lib.mws_test_pw_formats
+        previous = count()
         if event == "remove":
             self.producer.terminate()
             self.producer.wait(timeout=4)
@@ -216,14 +234,25 @@ class Scenario:
                 return (lines[-2] == expected and lines[-1].startswith("state=streaming") and
                         (event != "limited" or lines[-3] == "range=2"))
             wait_until(negotiated, "renegotiated " + event)
-        time.sleep(0.3)
+        wait_until(lambda: count() != previous, "receiver observed " + event)
+        if event not in ("remove", "server"):
+            wait_until(self.active_link, "active link after " + event)
 
     def feed(self):
+        self.alive(self.producer)
+        self.alive(self.policy)
         (self.directory / "feed").touch()
 
     def close(self):
         if self.worker:
-            self.worker.join()
+            self.worker.join(2)
+            if self.worker.is_alive():
+                raise TimeoutError("capture still running; supervisor must stop this process group")
+        if self.children and self.children[0].poll() is None and sys.exc_info()[0] is not None:
+            try:
+                self.graph()
+            except Exception as exc:
+                print("last graph unavailable:", exc, flush=True)
         if self.manager:
             lib.MaaWSManagerDestroy(self.manager)
             self.manager = None
@@ -269,15 +298,6 @@ def reused(first, second):
     assert (second["sample_id"], second["sampled"], second["session"]) == \
            (first["sample_id"], first["sampled"], first["session"])
     assert second["seq"] == first["seq"]
-
-
-def run(name, body, **kwargs):
-    scenario = Scenario(name)
-    try:
-        scenario.setup(**kwargs)
-        body(scenario)
-    finally:
-        scenario.close()
 
 
 def recovery(s, before, size=(64, 48), source_format="BGRA"):
@@ -350,14 +370,6 @@ def consecutive(s):
     recovery(s, first)
 
 
-for mode, kwargs in (("normal", {}), ("fresh", {"fresh": True}),
-                     ("age", {"age": 4_000_000_000}), ("short", {"age": 1_000_000_000})):
-    run(mode, lambda s: silence(s, mode), **kwargs)
-for event in ("switch", "resize", "remove", "server"):
-    for phase in ("before-request", "waiting", "first-pending"):
-        run(event + "-" + phase, lambda s: transition(s, event, phase))
-
-
 def cycle(s):
     s.event("switch")
     s.event("restore")
@@ -383,10 +395,115 @@ def wrong_channels(s):
     raise AssertionError("reversed BGRA channels escaped the pixel check")
 
 
-run("wrong-order-control", wrong_channels, wrong_order=True)
-run("color-only", color_only)
-run("format-cycle", cycle)
-run("deadline", lambda s: interruption(s, False), timeout=200_000_000)
-run("cancel", lambda s: interruption(s, True))
-run("consecutive", consecutive)
-print("All PipeWire protocol scenarios passed", flush=True)
+def scenarios():
+    for mode, kwargs in (("normal", {}), ("fresh", {"fresh": True}),
+                         ("age", {"age": 4_000_000_000}), ("short", {"age": 1_000_000_000})):
+        yield mode, silence, (mode,), kwargs
+    for event in ("switch", "resize", "remove", "server"):
+        for phase in ("before-request", "waiting", "first-pending"):
+            yield event + "-" + phase, transition, (event, phase), {}
+    yield "wrong-order-control", wrong_channels, (), {"wrong_order": True}
+    yield "color-only", color_only, (), {}
+    yield "format-cycle", cycle, (), {}
+    yield "deadline", interruption, (False,), {"timeout": 200_000_000}
+    yield "cancel", interruption, (True,), {}
+    yield "consecutive", consecutive, (), {}
+
+
+def supervise(name, directory):
+    directory.mkdir(mode=0o700)
+    if len(os.fsencode(directory / "pipewire-0.lock")) >= 108:
+        raise ValueError("PipeWire socket path too long")
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("PIPEWIRE_", "WIREPLUMBER_", "SPA_"))
+           and k not in ("DISPLAY", "WAYLAND_DISPLAY")}
+    env.update(XDG_RUNTIME_DIR=str(directory), PIPEWIRE_RUNTIME_DIR=str(directory),
+               PIPEWIRE_REMOTE="pipewire-0", XDG_STATE_HOME=str(directory / "state"),
+               XDG_CONFIG_HOME=str(directory / "config"), XDG_CACHE_HOME=str(directory / "cache"))
+    with (directory / "scenario.log").open("wb") as log:
+        child = subprocess.Popen([sys.executable, "-Bu", *sys.argv, name, str(directory)],
+                                 env=env, start_new_session=True, stdout=log, stderr=subprocess.STDOUT)
+        try:
+            status = child.wait(timeout=35)
+        finally:
+            # A stuck native call must never race Manager destruction. Only this
+            # scenario's private process group is targeted, including on crash.
+            try:
+                os.killpg(child.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            child.wait(timeout=3)
+            try:
+                with (directory / "scenario.log").open("rb") as source:
+                    sys.stdout.buffer.write(bounded_log(source, 64 * 1024))
+                    sys.stdout.buffer.flush()
+            except OSError as exc:
+                print(f"Cannot read scenario log: {exc}", file=sys.stderr)
+    if status:
+        raise RuntimeError(f"{name} exited {status}")
+
+
+if sys.argv[1:] == ["--list-scenarios"]:
+    for name, *_ in scenarios():
+        print(name)
+    sys.exit(0)
+
+
+if not __debug__:
+    raise SystemExit("protocol checks require assertions")
+if len(sys.argv) not in (4, 6) or not all(Path(p).is_absolute() for p in sys.argv[1:4]):
+    raise SystemExit("usage: regression.py ABS_PRODUCER ABS_LIBRARY ABS_BINDINGS")
+PRODUCER, LIBRARY, BINDINGS = sys.argv[1:4]
+if not os.environ.get("DBUS_SESSION_BUS_ADDRESS"):
+    raise SystemExit("run with dbus-run-session -- python3 -B ...")
+sys.path.insert(0, BINDINGS)
+os.environ["MAA_WS_LIB"] = LIBRARY
+from maa_capture import _ffi as F, _loader
+from maa_capture._core import _new
+
+cases = {}
+for name, body, args, kwargs in scenarios():
+    if name in cases:
+        raise RuntimeError(f"duplicate scenario: {name}")
+    cases[name] = body, args, kwargs
+if len(sys.argv) == 6:
+    import resource
+    # Bound individual on-disk logs, including descendants, before starting PipeWire.
+    soft, hard = resource.getrlimit(resource.RLIMIT_FSIZE)
+    limit = 4 * 1024 * 1024
+    resource.setrlimit(resource.RLIMIT_FSIZE, (limit if soft == resource.RLIM_INFINITY else min(soft, limit), hard))
+    name = sys.argv[4]
+    body, args, kwargs = cases[name]
+    lib = _loader.load()
+    assert lib.MaaWSGetAbiVersion() == 4
+    assert lib.MaaWSManagerGetAvailableMethods() & METHOD_PIPEWIRE
+    scenario = Scenario(name)
+    try:
+        print("phase=setup")
+        scenario.setup(**kwargs)
+        print("phase=capture")
+        body(scenario, *args)
+    finally:
+        print("phase=cleanup")
+        scenario.close()
+else:
+    def interrupted(signum, _frame):
+        raise SystemExit(128 + signum)
+
+    signal.signal(signal.SIGTERM, interrupted)
+    root = Path(tempfile.mkdtemp(prefix="pwt-", dir="/tmp"))
+    if os.environ.get("MWS_PW_REPORT"):
+        report = Path(os.environ["MWS_PW_REPORT"])
+        report.mkdir(parents=True, exist_ok=True)
+        (report / "runtime.txt").write_text(str(root))
+    print("Protocol logs:", root, flush=True)
+    assert len(cases) == 22, "unexpected protocol scenario count"
+    for name in cases:
+        if os.environ.get("MWS_PW_REPORT"):
+            (report / "current.txt").write_text(name)
+        print("SCENARIO", name, flush=True)
+        supervise(name, root / name)
+        if os.environ.get("MWS_PW_REPORT"):
+            with (report / "passed.txt").open("a") as passed:
+                print(name, file=passed)
+        print("PASSED", name, flush=True)
+    print("All PipeWire protocol scenarios passed", flush=True)

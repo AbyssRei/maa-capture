@@ -154,6 +154,7 @@ static void tick(void *data, uint64_t expirations)
     if ((!sent || access("feed", F_OK) == 0) &&
         monotonic_ms() - last_trigger >= 60) {
         CHECK(pw_stream_is_driving(stream));
+        printf("trigger after frame=%d\n", sent);
         CHECK(pw_stream_trigger_process(stream) >= 0);
         last_trigger = monotonic_ms();
     }
