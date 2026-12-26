@@ -471,33 +471,10 @@ static bool image_interface_contracts() {
     return roi_refused && continuous && fill_refused && fill_applied && dispatch;
 }
 
-static bool sample_clock_contracts() {
-    // The library sample time must not include the backend's readback: a slow
-    // read must not make pixels look younger than they are.
-    struct TimedBackend : mws::TargetScreencapBase {
-        uint64_t pulled_at = 0;
-        TimedBackend() : TargetScreencapBase(mws::CaptureTarget::wlr("test",0),mws::Method_Wlr) {}
-        std::optional<mws::Image> capture_image() override {
-            pulled_at = mws::capture_clock_ns();
-            while (mws::capture_clock_ns() == pulled_at) {}
-            return mws::Image(2,3,3);
-        }
-    };
-    TimedBackend backend;
-    const auto frame = backend.screencap();
-    const bool delivered = frame && frame->sample.flags == MAA_WS_SAMPLE_NEW && frame->sample.sampled_at_ns;
-    const bool stamped_before_pull = delivered && frame->sample.sampled_at_ns <= backend.pulled_at;
-    const bool timestamp_matches = delivered && frame->sample.sampled_at_ns == frame->source.timestamp_ns;
-    std::printf("sample clock: delivered=%d stamped_before_pull=%d timestamp_matches=%d\n", delivered,
-        stamped_before_pull, timestamp_matches);
-    return stamped_before_pull && timestamp_matches;
-}
 int main(int argc, char** argv) {
     if (argc == 2 && std::strcmp(argv[1], "image-copy") == 0) return image_copy_contracts() ? 0 : 1;
     CHECK(image_copy_contracts());
     if (argc == 2 && std::strcmp(argv[1], "image-interface") == 0) return image_interface_contracts() ? 0 : 1;
-    if (argc == 2 && std::strcmp(argv[1], "sample-clock") == 0) return sample_clock_contracts() ? 0 : 1;
-    CHECK(sample_clock_contracts());
     CHECK(image_interface_contracts());
     if (argc == 2 && std::strcmp(argv[1], "window-rollback") == 0) {
         const bool lease = failed_apply_retry();

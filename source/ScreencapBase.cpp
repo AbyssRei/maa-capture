@@ -7,7 +7,8 @@
 #include "maa-capture/Windows/PseudoMinimizeHelper.h"
 #endif
 namespace mws::detail {
-#if !defined(__APPLE__)
+// The standalone sample-clock regression links its own deterministic resolver.
+#if !defined(__APPLE__) && !defined(MWS_TEST_SOURCE_RESOLVER)
 bool resolve_source(const CaptureTarget& t, MaaWSFrameInfo& i, uint64_t& identity, MaaWSError& e) {
     i = {}; i.struct_size = sizeof(i); i.target_type = t.type; i.scope = target_scope(t);
     i.axis = MAA_WS_AXIS_X_RIGHT_Y_DOWN; i.limitations = MAA_WS_LIMIT_NONATOMIC;

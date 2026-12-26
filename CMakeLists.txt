@@ -204,6 +204,16 @@ if(MWS_BUILD_TESTS)
     target_include_directories(maa_capture_contracts PRIVATE source)
     target_link_libraries(maa_capture_contracts PRIVATE maa-capture::maa-capture)
     add_test(NAME capture_contracts COMMAND maa_capture_contracts)
+    # Keep clock validation independent of desktop enumeration and permissions.
+    add_executable(maa_capture_sample_clock tests/sample_clock.cpp source/ScreencapBase.cpp)
+    target_include_directories(maa_capture_sample_clock PRIVATE source)
+    target_compile_definitions(maa_capture_sample_clock PRIVATE MWS_TEST_SOURCE_RESOLVER)
+    target_link_libraries(maa_capture_sample_clock PRIVATE maa-capture::maa-capture)
+    if(WIN32)
+        target_compile_definitions(maa_capture_sample_clock PRIVATE _WIN32_WINNT=0x0A00 NOMINMAX WIN32_LEAN_AND_MEAN)
+    endif()
+    add_test(NAME sample_clock COMMAND maa_capture_sample_clock)
+    set_tests_properties(sample_clock PROPERTIES TIMEOUT 10)
     # Compile the real C entry points with a test-only cancellation rendezvous.
     # The shared library and its exported API do not get the test hook.
     add_executable(maa_capture_cancel_epoch tests/cancel_epoch.cpp source/CustomScreencap.cpp)
