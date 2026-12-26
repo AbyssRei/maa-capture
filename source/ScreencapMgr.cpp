@@ -54,11 +54,16 @@ const char* method_name(uint64_t m) {
     default: return "Custom";
     }
 }
+#if MWS_PIPEWIRE_AVAILABLE
+static auto make_pipewire(const CaptureOptions& options) {
+    return std::make_shared<PipeWireScreencap>(options.target, bool(options.policy.flags & MAA_WS_POLICY_PIPEWIRE_CACHE));
+}
+#endif
 ScreencapMgr::ScreencapMgr(CaptureOptions options) : options_(std::move(options)) {
     if (!validate_options(options_, error_)) throw std::invalid_argument(error_.message);
 #if MWS_PIPEWIRE_AVAILABLE
     if (options_.target.type == MAA_WS_TARGET_PIPEWIRE && options_.target.pipewire_fd >= 0)
-        portal_ = std::make_shared<PipeWireScreencap>(options_.target);
+        portal_ = make_pipewire(options_);
 #endif
 }
 #if MWS_PIPEWIRE_AVAILABLE
@@ -202,7 +207,7 @@ void ScreencapMgr::build_builtin_units() {
     add(Method_ScreenCaptureKit, [&] { return std::make_shared<ScreenCaptureKitScreencap>(t); });
 #else
 #if MWS_PIPEWIRE_AVAILABLE
-    add(Method_PipeWire, [&] { return portal_ ? portal_ : std::make_shared<PipeWireScreencap>(t); });
+    add(Method_PipeWire, [&] { return portal_ ? portal_ : make_pipewire(options_); });
 #endif
 #if MWS_WLR_AVAILABLE
     if ((enabled & Method_Wlr) && !units_.contains("Wlr")) {
@@ -347,10 +352,14 @@ std::optional<CaptureFrame> ScreencapMgr::screencap() {
         selected_->set_operation(operation);
         std::optional<CaptureFrame> frame;
         bool connection_frame = false;
+        bool pending_layout_changed = false;
         if (pending_frame_) {
             auto pending = std::move(*pending_frame_); pending_frame_.reset();
             MaaWSError freshness {};
-            if (selected_->validate_pending_frame(pending) && operation->accepts(pending, freshness)) {
+            const bool valid = selected_->validate_pending_frame(pending);
+            pending_layout_changed = !valid && pending.source.method == MAA_WS_METHOD_PIPEWIRE &&
+                                     selected_->last_error().code == MAA_WS_LAYOUT_CHANGED;
+            if (valid && operation->accepts(pending, freshness)) {
                 connection_frame = true;
                 frame = std::move(pending);
             }
@@ -362,6 +371,10 @@ std::optional<CaptureFrame> ScreencapMgr::screencap() {
         if (!check_operation(frame ? frame->source.method : selected_->last_error().method)) return {};
         if (!frame) {
             error_ = selected_->last_error();
+            // Rejecting the pending frame is internal: if resampling only
+            // times out, surface that layout change once to the caller.
+            if (pending_layout_changed && error_.code == MAA_WS_TIMEOUT)
+                error_ = capture_error(MAA_WS_LAYOUT_CHANGED, MAA_WS_STAGE_CAPTURE, "Pending PipeWire sample expired", MAA_WS_METHOD_PIPEWIRE);
             if (!error_.code) fail(capture_error(MAA_WS_CAPTURE_FAILED, MAA_WS_STAGE_CAPTURE, "Provider did not return a frame"));
             return {};
         }

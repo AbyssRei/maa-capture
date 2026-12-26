@@ -455,8 +455,8 @@ int PipeWireScreencap::Authorization::discard() noexcept
     return ::close(std::exchange(fd_, -1)) == 0 ? 0 : errno;
 }
 
-PipeWireScreencap::PipeWireScreencap(CaptureTarget target)
-    : TargetScreencapBase(target, MAA_WS_METHOD_PIPEWIRE, true)
+PipeWireScreencap::PipeWireScreencap(CaptureTarget target, bool cache_timeout)
+    : TargetScreencapBase(target, MAA_WS_METHOD_PIPEWIRE, cache_timeout)
     , authorization_(target.pipewire_fd)
     , pipewire_node_id_(target.node_id)
 {
@@ -568,7 +568,6 @@ void PipeWireScreencap::close_internal()
     connected_ = false;
     terminal_ = false;
     wait_ = Wait::Idle;
-    frame_timeout_count_ = 0;
     format_ = {};
     incoming_.reset();
     ++generation_;
@@ -697,13 +696,8 @@ std::optional<Image> PipeWireScreencap::capture_image()
         error_ = capture_error(MAA_WS_TARGET_CHANGED, stage, "PipeWire stream disconnected", method_);
         return {};
     }
-    if (published_generation_ && published_generation_ != generation_) {
-        // Do not count timeouts from a previous format against a new one.
-        published_generation_ = 0;
-        frame_timeout_count_ = 0;
-    }
     if (pw_stream_set_active(pw_stream_, true) < 0) {
-        error_ = capture_error(MAA_WS_CAPTURE_FAILED, MAA_WS_STAGE_CAPTURE, "Cannot activate PipeWire stream", method_);
+        error_ = capture_error(MAA_WS_CAPTURE_FAILED, stage, "Cannot activate PipeWire stream", method_);
         return {};
     }
     const auto result = wait_locked(false);
@@ -712,28 +706,32 @@ std::optional<Image> PipeWireScreencap::capture_image()
     case Wait::Ready: break;
     case Wait::Interrupted: return {};
     case Wait::Timeout:
-        // Preserve the legacy three-replay limit in the isolated build. Only
-        // the public publisher owns a replayable frame and its sample identity.
-        if (frame_timeout_count_ < 4) ++frame_timeout_count_;
-        error_ = frame_timeout_count_ <= 3
-            ? capture_error(MAA_WS_TIMEOUT, MAA_WS_STAGE_CAPTURE, "No new PipeWire frame", method_)
-            : capture_error(MAA_WS_CAPTURE_FAILED, MAA_WS_STAGE_CAPTURE, "PipeWire producer stalled", method_);
+        // A format or route may have changed before this wait started. Report
+        // that transition even without a cache; silence alone is not a failure.
+        if (published_generation_ && (published_generation_ != generation_ || published_route_ != route_epoch_)) {
+            published_generation_ = 0;
+            error_ = capture_error(MAA_WS_LAYOUT_CHANGED, stage, "PipeWire sample format or route changed", method_);
+            return {};
+        }
+        error_ = capture_error(MAA_WS_TIMEOUT, stage, "No new PipeWire frame", method_);
         return {};
     case Wait::Disconnected:
-        error_ = capture_error(MAA_WS_TARGET_CHANGED, MAA_WS_STAGE_CAPTURE, "PipeWire stream disconnected", method_);
+        error_ = capture_error(MAA_WS_TARGET_CHANGED, stage, "PipeWire stream disconnected", method_);
         return {};
     case Wait::Invalidated:
-        error_ = capture_error(MAA_WS_LAYOUT_CHANGED, MAA_WS_STAGE_CAPTURE, "PipeWire format invalidated", method_);
+        // The waiting caller already observes this change. A subsequent idle
+        // wait on the recovered stream must not report the old sample again.
+        published_generation_ = 0;
+        error_ = capture_error(MAA_WS_LAYOUT_CHANGED, stage, "PipeWire format invalidated", method_);
         return {};
     default:
-        error_ = capture_error(MAA_WS_CAPTURE_FAILED, MAA_WS_STAGE_CAPTURE, "PipeWire buffer or wait failed", method_);
+        error_ = capture_error(MAA_WS_CAPTURE_FAILED, stage, "PipeWire buffer or wait failed", method_);
         return {};
     }
     const auto sample_route = route_epoch_;
     auto raw = std::move(*incoming_);
     incoming_.reset();
     lock.unlock();
-    frame_timeout_count_ = 0;
     invalidate_cache("new_sample");
 #ifdef MWS_TEST_PIPEWIRE_EVENTS
     if (before_conversion) before_conversion();
@@ -762,18 +760,36 @@ std::optional<Image> PipeWireScreencap::capture_image()
 bool PipeWireScreencap::validate_pending_frame(const CaptureFrame& frame)
 {
     std::lock_guard guard(capture_mutex_);
-    if (!TargetScreencapBase::validate_pending_frame(frame)) return false;
+    const auto stage = operation_ ? operation_->stage : MAA_WS_STAGE_CAPTURE;
+    if (!TargetScreencapBase::validate_pending_frame(frame)) {
+        error_.stage = stage;
+        return false;
+    }
     if (pw_thread_loop_) {
         LoopLocker lock(pw_thread_loop_);
-        if (source_error(MAA_WS_STAGE_CAPTURE)) return false;
+        if (source_error(stage)) return false;
         if (connected_ && !terminal_) {
-            if (route_verified() && published_route_ == route_epoch_ && published_generation_ == generation_ && frame.sample.sample_id == next_sample_ &&
+            const bool same_generation = published_route_ == route_epoch_ && published_generation_ == generation_;
+            const bool latest = frame.sample.sample_id == next_sample_ && frame.sample.session_id == capture_session_;
+            if (route_verified() && same_generation && latest &&
                 frame.source.pixel_width == format_.width && frame.source.pixel_height == format_.height) return true;
-            error_ = capture_error(MAA_WS_LAYOUT_CHANGED, MAA_WS_STAGE_CAPTURE, "PipeWire sample format expired", method_);
+            // Only acknowledge the transition for this publication. Probing an
+            // older frame must not invalidate a newer sample or its cache.
+            if (latest && !same_generation) {
+                published_generation_ = 0;
+                // A final Manager check can reject an already cached copy. Do
+                // not destroy a cache entry while its reference is being checked:
+                // the replay path drops it on failure after this call returns.
+                if (cached_frame_ && &frame != &*cached_frame_) {
+                    lock.unlock();
+                    invalidate_cache("stream");
+                }
+            }
+            error_ = capture_error(MAA_WS_LAYOUT_CHANGED, stage, "PipeWire sample format expired", method_);
             return false;
         }
     }
-    error_ = capture_error(MAA_WS_TARGET_CHANGED, MAA_WS_STAGE_CAPTURE, "PipeWire sample no longer current", method_);
+    error_ = capture_error(MAA_WS_TARGET_CHANGED, stage, "PipeWire sample no longer current", method_);
     return false;
 }
 

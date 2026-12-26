@@ -96,6 +96,12 @@ class Checks(unittest.TestCase):
             with self.assertRaises(ValueError):
                 ci['require_exact'](bad, ci['SCENARIOS'])
 
+    def test_policy_inventory(self):
+        actual = ci['executor_names']('--list-policy')
+        self.assertEqual(len(actual), 34)
+        self.assertTrue(ci['POLICY'].isdisjoint(ci['SCENARIOS'] | ci['LIFECYCLE']))
+        ci['require_exact'](actual, ci['POLICY'])
+
     def test_lifecycle_inventory(self):
         actual = ci['executor_names']('--list-lifecycle')
         self.assertEqual(len(actual), 4)
@@ -169,6 +175,36 @@ class Checks(unittest.TestCase):
                         self.assertEqual((report / 'upload' / log).read_text(), log)
                     if fault == 'symlink':
                         self.assertFalse((report / 'upload' / name).exists())
+
+    def test_damaged_completion_lists_never_select_a_scenario(self):
+        for group, scenario in [('lifecycle', 'lifecycle-grant'), ('policy', 'cache-first')]:
+            with self.subTest(group=group):
+                report = self.report / group
+                report.mkdir()
+                (report / 'current.txt').write_text(scenario)
+                (report / f'{group}.txt').write_bytes(b'\xff')
+                output = io.StringIO()
+                with patch.dict(os.environ, MWS_PW_FAILED='true'), contextlib.redirect_stdout(output), \
+                        patch.dict(ci['summarize'].__globals__, collect=lambda _, name: self.assertIsNone(name)):
+                    ci['summarize'](report)
+                self.assertIn('completion count unavailable', output.getvalue())
+                self.assertNotIn('First incomplete scenario', output.getvalue())
+
+    def test_completion_list_semantics(self):
+        for file, current, valid, foreign in (
+                ('passed', 'normal', 'fresh', 'cache-first'),
+                ('policy', 'cache-first', 'cache-cycle', 'normal'),
+                ('lifecycle', 'lifecycle', 'lifecycle-grant', 'cache-cycle')):
+            (self.report / 'current.txt').write_text(current)
+            for names, expected in (([], current), ([valid], current), ([current], None),
+                                    ([valid, valid], None), (['unknown-case'], None), ([foreign], None)):
+                with self.subTest(file=file, names=names):
+                    (self.report / f'{file}.txt').write_text(''.join(n + '\n' for n in names))
+                    selected = []
+                    with patch.dict(os.environ, MWS_PW_FAILED='true'), contextlib.redirect_stdout(io.StringIO()), \
+                            patch.dict(ci['summarize'].__globals__, collect=lambda _, name: selected.append(name)):
+                        ci['summarize'](self.report)
+                    self.assertEqual(selected, [expected])
 
     def test_invalid_runtime_directory(self):
         (self.report / 'runtime.txt').write_text('/tmp/other-run')

@@ -52,7 +52,12 @@ bool validate_options(const CaptureOptions& o, MaaWSError& e) {
     constexpr uint64_t known = MAA_WS_POLICY_FRAMEPOOL_CACHE | MAA_WS_POLICY_DXGI_CACHE |
         MAA_WS_POLICY_STRICT_BACKGROUND | MAA_WS_POLICY_FRESH_ONLY | MAA_WS_POLICY_DIAGNOSTICS | MAA_WS_POLICY_PIPEWIRE_CACHE;
     if (o.policy.flags & ~known) return invalid("Unknown capture policy flags");
-    if (o.policy.max_native_sample_age_ns || (o.policy.flags & MAA_WS_POLICY_PIPEWIRE_CACHE)) {
+    if ((o.policy.flags & MAA_WS_POLICY_PIPEWIRE_CACHE) &&
+        (!MWS_PIPEWIRE_AVAILABLE || t.type != MAA_WS_TARGET_PIPEWIRE || (o.methods && !(o.methods & Method_PipeWire)))) {
+        e = capture_error(MAA_WS_UNSUPPORTED_OPTION, MAA_WS_STAGE_CREATE, "PipeWire caching requires an available PipeWire source");
+        return false;
+    }
+    if (o.policy.max_native_sample_age_ns) {
         e = capture_error(MAA_WS_UNSUPPORTED_OPTION, MAA_WS_STAGE_CREATE, "Requested ABI 4 policy is not implemented");
         return false;
     }

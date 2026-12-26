@@ -3,6 +3,8 @@
 package maa_capture
 
 import (
+	"os"
+	"strings"
 	"testing"
 	"unsafe"
 )
@@ -26,5 +28,33 @@ func TestNativeAgeFeatureGate(t *testing.T) {
 	}
 	if err := validatePolicy(CapturePolicy{MaxSampleAgeNs: 5}, 0); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestPipeWireCacheFeatureGate(t *testing.T) {
+	p := CapturePolicy{Flags: PolicyPipeWireCache}
+	if validatePolicy(p, FeatureNativeSampleAge) == nil {
+		t.Fatal("unadvertised PipeWire cache accepted")
+	}
+	if err := validatePolicy(p, FeaturePipeWireCache); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestRuntimeRejectsPipeWireCache(t *testing.T) {
+	if path := os.Getenv("MAA_WS_LIB"); path != "" {
+		SetLibPath(path)
+	}
+	target, err := CustomTarget("test", 8)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, err := NewManager(CaptureOptions{Target: target, Policy: CapturePolicy{Flags: PolicyPipeWireCache}})
+	if m != nil {
+		m.Close()
+		t.Fatal("unavailable PipeWire cache accepted")
+	}
+	if err == nil || !strings.Contains(err.Error(), "PipeWire caching") {
+		t.Fatalf("expected PipeWire cache rejection, got %v", err)
 	}
 }

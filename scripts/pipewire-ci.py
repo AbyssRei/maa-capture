@@ -15,7 +15,7 @@ from diagnostics import bounded_log, bounded_stream
 MIB = 1024 * 1024
 BUDGET = 16 * MIB
 # Intentionally independent of the executor: deleting a scenario must fail CI.
-STATES = {"pipewire_state", "pipewire_commit_cancel", "pipewire_commit_deadline",
+STATES = {"pipewire_state", "pipewire_commit_direct-policy", "pipewire_commit_cancel", "pipewire_commit_deadline",
           "pipewire_commit_format", "pipewire_commit_choice", "pipewire_commit_identity",
           "pipewire_commit_early_link", "pipewire_fd_start_failure",
           "pipewire_route_paused", "pipewire_route_intermediate", "pipewire_route_last",
@@ -26,8 +26,14 @@ STATES = {"pipewire_state", "pipewire_commit_cancel", "pipewire_commit_deadline"
           "pipewire_fd_manager_loop_failure", "pipewire_fd_manager_context_failure"}
 PROTOCOL = {"pipewire_protocol"}
 LIFECYCLE = {"lifecycle", "lifecycle-cancel", "lifecycle-grant", "cancel-disconnect-error"}
+POLICY = {"commit-idle-strict", "commit-idle-cache", "connect-publish-strict", "connect-publish-cache", "fresh-consumed", "fresh-consumed-age",
+          "publish-strict", "publish-cache", "strict-switch-idle", "cache-switch-idle",
+          "strict-resize-idle", "cache-resize-idle", "strict-pause-idle", "cache-pause-idle",
+          "first-invalidated", "cache-cycle", "strict-age-new", "cache-age-new", "python-cache", "python-strict", "cached-consecutive", "strict-first", "cache-first", "cache-wrong",
+          "strict-fresh", "strict-age", "cache-fresh-age", "cache-age-valid", "cache-deadline", "cache-cancel",
+          "cache-switch", "cache-remove", "cache-disconnect", "cache-reconnect"}
 SCENARIOS = {"normal", "fresh", "age", "short", "wrong-order-control", "color-only",
-             "format-cycle", "deadline", "cancel", "consecutive", "route-queued", "route-flush-failure",
+             "format-cycle", "deadline", "cancel", "strict-consecutive", "route-queued", "route-flush-failure",
              "override-autoconnect", "override-trailing",
              "route-extra-waiting", "route-extra-pending", "route-extra-cached", "route-extra-removed",
              "route-replaced", "route-relinked",
@@ -90,10 +96,10 @@ def executor_names(option="--list-scenarios"):
 
 
 def diagnostic_files(report, scenario):
-    for name in ("environment.txt", "current.txt", "passed.txt", "lifecycle.txt", "started.txt"):
+    for name in ("environment.txt", "current.txt", "passed.txt", "lifecycle.txt", "policy.txt", "started.txt"):
         yield report / name, 65536
     roots = diagnostic_lines(report / "runtime.txt") or []
-    if scenario in SCENARIOS | LIFECYCLE and len(roots) == 1 and re.fullmatch(r"/tmp/pwt-[a-z0-9_]+", roots[0]):
+    if scenario in SCENARIOS | LIFECYCLE | POLICY and len(roots) == 1 and re.fullmatch(r"/tmp/pwt-[a-z0-9_]+", roots[0]):
         root = Path(roots[0])
         directory = root / scenario
         if not root.is_symlink() and not directory.is_symlink():
@@ -138,22 +144,19 @@ def summarize(report):
             print(f"- {group} CTest: missing, invalid or failed")
         else:
             print(f"- {group} CTest: {len(expected)}/{len(expected)} passed")
-    passed = diagnostic_lines(report / "passed.txt")
     current = diagnostic_lines(report / "current.txt") or []
     failed = None
-    if passed is None:
-        print("- Protocol scenarios: completion count unavailable")
-    else:
-        if len(current) == 1 and current[0] in SCENARIOS and current[0] not in passed:
+    for label, file, expected in (("Protocol scenarios", "passed", SCENARIOS),
+                                  ("Lifecycle", "lifecycle", LIFECYCLE), ("Policy", "policy", POLICY)):
+        completed = diagnostic_lines(report / f"{file}.txt")
+        # A valid partial list can identify the interrupted scenario. A corrupt
+        # list cannot, even if it happens to decode as UTF-8.
+        if completed is None or len(expected.intersection(completed)) != len(completed):
+            print(f"- {label}: completion count unavailable (invalid {file}.txt)")
+            continue
+        if len(current) == 1 and current[0] in expected and current[0] not in completed:
             failed = current[0]
-        count = len(SCENARIOS.intersection(passed))
-        print(f"- Protocol scenarios: {count}/{len(SCENARIOS)} unique completions")
-        if count != len(passed):
-            print("- Invalid scenario list: duplicate or unexpected names")
-    lifecycle = diagnostic_lines(report / "lifecycle.txt") or []
-    if len(current) == 1 and current[0] in LIFECYCLE and current[0] not in lifecycle:
-        failed = current[0]
-    print(f"- Lifecycle: {len(LIFECYCLE.intersection(lifecycle))}/{len(LIFECYCLE)} unique completions")
+        print(f"- {label}: {len(completed)}/{len(expected)} unique completions")
     if failed:
         print(f"- First incomplete scenario: `{failed}`")
     if os.environ.get("MWS_PW_FAILED") == "true":
@@ -174,6 +177,7 @@ def main():
         case "inventory":
             require_exact(executor_names(), SCENARIOS)
             require_exact(executor_names("--list-lifecycle"), LIFECYCLE)
+            require_exact(executor_names("--list-policy"), POLICY)
             data = subprocess.check_output(["ctest", "--test-dir", sys.argv[2], "-L", "pipewire", "--show-only=json-v1"])
             require_exact([test["name"] for test in json.loads(data)["tests"]], STATES | PROTOCOL)
         case "state":
@@ -182,6 +186,7 @@ def main():
             validate_junit(report / "protocol.xml", PROTOCOL)
             require_exact(lines(report / "passed.txt"), SCENARIOS)
             require_exact(lines(report / "lifecycle.txt"), LIFECYCLE)
+            require_exact(lines(report / "policy.txt"), POLICY)
         case "summary":
             summarize(report)
         case _:
