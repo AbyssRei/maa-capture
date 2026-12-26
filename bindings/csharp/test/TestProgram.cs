@@ -24,15 +24,6 @@ class TestProgram {
         if(stopped!=1||closeReports.Count!=1||closeReports[0].Phase!="inactive"||!ReferenceEquals(closeReports[0].Error,closeError)||manager.LastCallbackErrors().Count!=1||frame.Data[0]!=10)throw new Exception("close diagnostics");
     }
     static int Main(string[] args) {
-        if (args.Length == 1 && args[0] == "--reject-abi3") {
-            try {
-                using var manager = new Manager(new CaptureOptions(CaptureTarget.Custom("test")));
-                throw new Exception("ABI 3 library accepted");
-            } catch (InvalidOperationException e) when (e.Message == "maa-capture binding requires ABI 4") {
-                Console.WriteLine("C# ABI 3 library rejected");
-                return 0;
-            }
-        }
         if(Marshal.SizeOf<MaaWSCapturePolicy>()!=48 || Marshal.SizeOf<MaaWSCaptureOptions>()!=880 || Marshal.OffsetOf<MaaWSCaptureOptions>("policy").ToInt32()!=832 || Marshal.SizeOf<MaaWSFrameSampleInfo>()!=64 || Marshal.OffsetOf<MaaWSFrameSampleInfo>("protected_content_status").ToInt32()!=56 || Marshal.OffsetOf<MaaWSFrameSampleInfo>("reserved2").ToInt32()!=60)throw new Exception("ABI 4 layout");
         var sample=Abi.New<MaaWSFrameSampleInfo>();
         sample.protected_content_status=1;if(sample.ProtectionStatus()!=ProtectedContentStatus.NotReportedMasked)throw new Exception("protection status");

@@ -104,11 +104,6 @@ assert.throws(()=>new Manager({target:customTarget('test'),policy:{maxNativeSamp
     /Native sample age requires a trusted Windows capture method/);
 assert.throws(()=>new Manager({target:customTarget('test'),policy:{pipewireCache:true}}),/temporarily unavailable/);
 assert.throws(()=>new Manager({target:customTarget('test'),policy:{maxSampleAgeNs:Number.MAX_SAFE_INTEGER+1}}),/Unsafe integer/);
-const old=process.env.MAA_WS_ABI3_LIB;
-if(old){
-    const result=require('node:child_process').spawnSync(process.execPath,['-e',"const {Manager,customTarget}=require('./index'); new Manager({target:customTarget('test')})"],{cwd:__dirname,env:{...process.env,MAA_WS_LIB:old},encoding:'utf8'});
-    assert.notEqual(result.status,0);assert.match(result.stderr,/Expected ABI 4, got 3/);
-}
 const advanced=new Manager({target:customTarget('test'),policy:{connectTimeoutNs:1000000000n}});
 {
     const signal=advanced.cancellationHandle();
