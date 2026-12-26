@@ -376,8 +376,12 @@ class BindingTests(unittest.TestCase):
                 result.protected_content_status = 1
         with self.assertRaisesRegex(RuntimeError, "PipeWire"):
             Manager(CaptureOptions(target=CustomTarget("test"), policy=CapturePolicy(pipewire_cache=True)))
-        with self.assertRaisesRegex(RuntimeError, "PipeWire"):
-            Manager(CaptureOptions(target=PipeWireTarget(1,1)))
+        if available_methods() & 64 and runtime_info().features & 4096:
+            with Manager(CaptureOptions(target=PipeWireTarget(-1, 1))) as pipewire:
+                self.assertEqual(pipewire.target, PipeWireTarget(-1, 1))
+        else:
+            with self.assertRaisesRegex(RuntimeError, "PipeWire"):
+                Manager(CaptureOptions(target=PipeWireTarget(1,1)))
 
     def test_native_age_creation_policy(self):
         features = runtime_info().features

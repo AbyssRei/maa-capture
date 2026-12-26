@@ -22,8 +22,8 @@
 // 握手使用 pw_thread_loop_timed_wait_full()/pw_thread_loop_signal()。
 // ============================================================================
 
-// 注意：编译进库需要在 CMake 配置期找到 libpipewire-0.3 与 libdrm
-// （目前仅供 MWS_BUILD_PIPEWIRE_TESTS 隔离构建使用）。
+// 注意：编译进库需要在 CMake 配置期找到 libpipewire-0.3 >= 1.1.0 与 libdrm
+// （正式 Linux 构建按依赖探测编入；MWS_BUILD_PIPEWIRE_TESTS 另建带测试事件接口的测试库）。
 
 #if !defined(__linux__)
 #error "PipeWireScreencap is Linux-only"

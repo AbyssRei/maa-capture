@@ -555,15 +555,28 @@ int main(int argc, char** argv) {
     CHECK(!MaaWSManagerCreate(&options, &e) && e.code == MAA_WS_UNSUPPORTED_OPTION);
     options.policy = {};
     options.target = CaptureTarget::pipewire(-1, 1);
-#if defined(__linux__)
+#if defined(__linux__) && MWS_PIPEWIRE_AVAILABLE
+    {
+        auto pipewire = MaaWSManagerCreate(&options, &e);
+        CHECK(pipewire);
+        if (pipewire) MaaWSManagerDestroy(pipewire);
+    }
+#elif defined(__linux__)
     CHECK(!MaaWSManagerCreate(&options, &e) && e.code == MAA_WS_METHOD_UNAVAILABLE);
 #else
     CHECK(!MaaWSManagerCreate(&options, &e) && e.code == MAA_WS_UNSUPPORTED_OPTION);
 #endif
+#if defined(__linux__) && MWS_PIPEWIRE_AVAILABLE
+    CHECK(MaaWSManagerGetAvailableMethods() & MAA_WS_METHOD_PIPEWIRE);
+#else
     CHECK(!(MaaWSManagerGetAvailableMethods() & MAA_WS_METHOD_PIPEWIRE));
+#endif
 #if defined(_WIN32)
     CHECK((MaaWSGetApiFeatures() & (MAA_WS_FEATURE_PIPEWIRE_CACHE | MAA_WS_FEATURE_PROTECTED_CONTENT | MAA_WS_FEATURE_NATIVE_SAMPLE_AGE))
           == (MAA_WS_FEATURE_PROTECTED_CONTENT | MAA_WS_FEATURE_NATIVE_SAMPLE_AGE));
+#elif defined(__linux__) && MWS_PIPEWIRE_AVAILABLE
+    CHECK((MaaWSGetApiFeatures() & (MAA_WS_FEATURE_PIPEWIRE_CACHE | MAA_WS_FEATURE_PROTECTED_CONTENT | MAA_WS_FEATURE_NATIVE_SAMPLE_AGE))
+          == MAA_WS_FEATURE_PIPEWIRE_CACHE);
 #else
     CHECK(!(MaaWSGetApiFeatures() & (MAA_WS_FEATURE_PIPEWIRE_CACHE | MAA_WS_FEATURE_PROTECTED_CONTENT | MAA_WS_FEATURE_NATIVE_SAMPLE_AGE)));
 #endif

@@ -347,7 +347,7 @@ jobs:
       - if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libpipewire-0.3-0 libwayland-client0
+          sudo apt-get install -y libpipewire-0.3-0 libdrm2 libwayland-client0
       - name: Install final wheel and exercise bundled ABI, callbacks and errors
         run: |
           python -m venv wheel-venv

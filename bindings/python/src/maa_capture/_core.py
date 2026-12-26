@@ -217,12 +217,13 @@ class Manager:
         e = _new(F.MaaWSError)
         features = self._lib.MaaWSGetApiFeatures()
         if isinstance(options.target, PipeWireTarget) and not (self._lib.MaaWSManagerGetAvailableMethods() & 64 and features & 4096):
-            # Earlier isolated libraries advertised the method but implicitly replayed frames.
-            raise RuntimeError("PipeWire is temporarily unavailable")
+            # Only runtimes that declare both the PipeWire method and explicit
+            # cache support may accept PipeWire targets; older isolated builds did not.
+            raise RuntimeError("PipeWire is not available in this runtime")
         if native.policy.max_native_sample_age_ns and not features & 16384:
             raise RuntimeError("Native sample age policy is not available yet")
         if native.policy.flags & 32 and not features & 4096:
-            raise RuntimeError("PipeWire caching is temporarily unavailable")
+            raise RuntimeError("PipeWire caching is not available in this runtime")
         self._handle = self._lib.MaaWSManagerCreate(C.byref(native),C.byref(e))
         if not self._handle:
             raise CaptureException(from_native(e,CaptureError))

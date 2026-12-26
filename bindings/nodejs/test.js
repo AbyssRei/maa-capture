@@ -102,7 +102,7 @@ console.log('Node.js ABI 4 OK');
 // On the Windows SDK this reaches native creation: a custom provider cannot certify native age.
 assert.throws(()=>new Manager({target:customTarget('test'),policy:{maxNativeSampleAgeNs:1n}}),
     /Native sample age requires a trusted Windows capture method/);
-assert.throws(()=>new Manager({target:customTarget('test'),policy:{pipewireCache:true}}),/temporarily unavailable/);
+assert.throws(()=>new Manager({target:customTarget('test'),policy:{pipewireCache:true}}),/not available in this runtime/);
 assert.throws(()=>new Manager({target:customTarget('test'),policy:{maxSampleAgeNs:Number.MAX_SAFE_INTEGER+1}}),/Unsafe integer/);
 const advanced=new Manager({target:customTarget('test'),policy:{connectTimeoutNs:1000000000n}});
 {

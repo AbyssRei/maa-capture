@@ -80,7 +80,7 @@ class Manager {
         for(const [name,bit] of Object.entries(flags)){const value=policy[name]??false;if(typeof value!=='boolean')throw new TypeError(name+' must be boolean');if(value)native.flags|=bit;}
         for(const [name,field] of Object.entries(durations))native[field]=uint(policy[name]??0n);
         if(native.max_native_sample_age_ns!==0n && !(BigInt(this.api.features)&16384n))throw new Error('Native sample age policy is not available');
-        if((native.flags&32n) && !(BigInt(this.api.features)&4096n))throw new Error('PipeWire is temporarily unavailable');
+        if((native.flags&32n) && !(BigInt(this.api.features)&4096n))throw new Error('PipeWire is not available in this runtime');
         o.policy=native;
         const e=init(T.MaaWSError);
         this.handle=this.api.create(o,e);
