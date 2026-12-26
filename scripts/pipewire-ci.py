@@ -16,10 +16,14 @@ MIB = 1024 * 1024
 BUDGET = 16 * MIB
 # Intentionally independent of the executor: deleting a scenario must fail CI.
 STATES = {"pipewire_state", "pipewire_commit_cancel", "pipewire_commit_deadline",
-          "pipewire_commit_format", "pipewire_commit_choice"}
+          "pipewire_commit_format", "pipewire_commit_choice",
+          "pipewire_fd_inactive", "pipewire_fd_close", "pipewire_fd_reuse", "pipewire_fd_error",
+          "pipewire_fd_loop_failure", "pipewire_fd_context_failure",
+          "pipewire_fd_manager_loop_failure", "pipewire_fd_manager_context_failure"}
 PROTOCOL = {"pipewire_protocol"}
 SCENARIOS = {"normal", "fresh", "age", "short", "wrong-order-control", "color-only",
-             "format-cycle", "deadline", "cancel", "consecutive"} | {
+             "format-cycle", "deadline", "cancel", "consecutive",
+             "fd-errors", "fd-destroy", "fd-inactive", "fd-rollback", "fd-timeout", "fd-keep", "fd-reuse"} | {
     f"{event}-{phase}" for event in ("switch", "resize", "remove", "server")
     for phase in ("before-request", "waiting", "first-pending")
 }

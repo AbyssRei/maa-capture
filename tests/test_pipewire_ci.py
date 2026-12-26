@@ -90,7 +90,7 @@ class Checks(unittest.TestCase):
 
     def test_independent_inventory(self):
         actual = ci['executor_names']()
-        self.assertEqual(len(actual), 22)
+        self.assertEqual(len(actual), 29)
         ci['require_exact'](actual, ci['SCENARIOS'])
         for bad in (actual[:-1], actual[:-1] + actual[:1], actual + ['extra']):
             with self.assertRaises(ValueError):
