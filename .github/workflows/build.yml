@@ -282,6 +282,73 @@ jobs:
           path: ${{ runner.temp }}/pipewire-report/upload/
           retention-days: 7
           if-no-files-found: warn
+  portal-headless-smoke:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+        with: {persist-credentials: false}
+      - name: Prepare synthetic headless portal dependencies
+        run: |
+          MWS_PORTAL_REPORT="$RUNNER_TEMP/portal-report"
+          echo "MWS_PORTAL_REPORT=$MWS_PORTAL_REPORT" >> "$GITHUB_ENV"
+          mkdir "$MWS_PORTAL_REPORT"
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake ninja-build g++ pkg-config linux-libc-dev libdrm-dev \
+            libpipewire-0.3-dev libspa-0.2-dev pipewire-bin libpipewire-0.3-modules \
+            libspa-0.2-modules wireplumber dbus-daemon \
+            xdg-desktop-portal python3-dbus python3-gi
+          {
+            source /etc/os-release
+            echo "$PRETTY_NAME"
+            uname -rm
+            echo "GCC $(g++ -dumpfullversion)"
+            cmake --version
+            python3 --version
+            pipewire --version
+            wireplumber --version
+            dbus-daemon --version | head -1
+            xdg-desktop-portal --version
+            python3 -c 'import dbus, gi; print("dbus", dbus.__version__)'
+          } | tee "$MWS_PORTAL_REPORT/environment.txt"
+      - name: Test portal smoke helpers offline
+        run: python3 -BI tests/test_portal_smoke.py
+      - name: Build formal Linux library and producer
+        run: |
+          cmake -S . -B build-portal -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DMWS_BUILD_TESTS=ON -DMWS_BUILD_PIPEWIRE_TESTS=ON -DMWS_BUILD_SAMPLES=OFF \
+            -DMWS_ENABLE_WLR=OFF
+          cmake --build build-portal --parallel 4 --target maa_pipewire_producer
+          # Build the formal shared library last so it links against libpipewire and libdrm.
+          cmake --build build-portal --parallel 4 --target maa-capture
+      - name: Run synthetic headless portal smoke
+        run: |
+          set +e
+          dbus-run-session -- python3 -B -u tests/portal/headless_smoke.py \
+            "$PWD/build-portal/maa_pipewire_producer" \
+            "$PWD/build-portal/libmaa-capture.so.4" \
+            "$PWD/bindings/python/src" 2>&1 | tee "$MWS_PORTAL_REPORT/smoke.log"
+          status=${PIPESTATUS[0]}
+          set -e
+          if [[ $status -eq 0 ]]; then
+            echo "Synthetic headless portal smoke passed; this is not real desktop Portal acceptance." >> "$GITHUB_STEP_SUMMARY"
+          elif [[ $status -eq 77 ]]; then
+            echo "Synthetic headless portal smoke: environment blocked (exit 77); not counted as pass." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "Synthetic headless portal smoke failed (exit $status)." >> "$GITHUB_STEP_SUMMARY"
+          fi
+          exit "$status"
+      - uses: actions/upload-artifact@v7
+        if: failure()
+        with:
+          name: portal-smoke-diagnostics-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/portal-report/
+          retention-days: 7
+          if-no-files-found: warn
 
   python-binding:
     needs: build
@@ -359,7 +426,7 @@ jobs:
           if ($LASTEXITCODE) { throw 'Final wheel runtime failed' }
   release:
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-    needs: [build, python-binding, final-wheel, source-rebuild, pipewire-regression]
+    needs: [build, python-binding, final-wheel, source-rebuild, pipewire-regression, portal-headless-smoke]
     runs-on: ubuntu-latest
     permissions: {contents: write}
     steps:
@@ -382,7 +449,7 @@ jobs:
           generate_release_notes: true
   publish-pypi:
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-    needs: [final-wheel, source-rebuild, pipewire-regression]
+    needs: [final-wheel, source-rebuild, pipewire-regression, portal-headless-smoke]
     runs-on: ubuntu-latest
     environment: pypi
     env:

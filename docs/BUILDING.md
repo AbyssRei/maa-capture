@@ -96,6 +96,12 @@ python3 -I scripts/pipewire-ci.py summary
 
 [离线回归](../tests/test_pipewire_ci.py)覆盖名单遗漏、重复、异常 JUnit、日志预算和符号链接过滤。失败时仅上传新建的 `upload` 白名单目录，不上传原始报告目录。场景控制台限 64 KiB，单个子进程文件写入限 4 MiB，生产者控制日志超过 64 KiB 直接失败，不截断后判断帧数。每份原始 JUnit 超过 8 MiB 则拒绝验收。诊断副本中单个进程日志限 1 MiB、图快照限 512 KiB、构建或测试日志和 JUnit 各限 4 MiB，文件内容合计不超过 16 MiB。截断时保留首尾并标记原始字节数；不完整 XML/JSON 另标 `.truncated.txt`。本机复验失败收集时，在新的报告目录完成测试后运行 `MWS_PW_FAILED=true python3 -BI scripts/pipewire-ci.py summary`。
 
+### 合成无头 Portal 冒烟（CI）
+
+[主工作流](../.github/workflows/build.yml)中的 `portal-headless-smoke` 在 `ubuntu-26.04` 运行，与三平台构建及 `pipewire-regression` 并行，限时 15 分钟。它安装 `pipewire-bin`、`libpipewire-0.3-modules`、`libspa-0.2-modules`、`wireplumber`、`dbus-daemon`、`xdg-desktop-portal`、`python3-dbus`、`python3-gi`，在 `dbus-run-session` 与私有 `XDG_RUNTIME_DIR` 中启动私有 PipeWire daemon、WirePlumber `-p policy`、正式 Linux 库（`build-portal/libmaa-capture.so.4`）和生产者 `maa_pipewire_producer`；脚本化 `org.freedesktop.impl.portal.ScreenCast` 后端由 `tests/portal/headless_smoke.py` 提供，通过 `XDG_DESKTOP_PORTAL_DIR` 与 `portals.conf` 选择，不使用 Wayland 合成器或真实桌面会话。
+
+入口 [tests/portal/headless_smoke.py](../tests/portal/headless_smoke.py) 用真实 `xdg-desktop-portal` 前端依次调用 `CreateSession`、`SelectSources(types=1)`、`Start`、`OpenPipeWireRemote`，检查 `Start` 返回唯一 stream 节点与 `pipewire-serial` 与私有图一致；随后用普通 daemon 连接（`pipewire_fd=-1`）对同一生产者取得 64×48 帧并逐字节校验 BGR 测试图案作为阳性对照；最后把 Portal 返回的受限 FD 交给正式库，按现有契约断言 `connect` 返回 `MAA_WS_TIMEOUT`（`stage=CONNECT`，消息 `No new PipeWire frame`），不要求受限 Portal FD 取到帧。该 job 失败会阻止 Release 和 PyPI；退出码 77 表示无头环境未满足，写入 Job Summary 后仍以非零结束，不计为通过。它是合成无头观察，不是真实 GNOME/KDE 桌面 Portal 的授权、拒绝、撤销或重连验收；真实 Portal 项继续记「未验证」。离线回归 [tests/test_portal_smoke.py](../tests/test_portal_smoke.py) 校验帧图案、`Start` 结果解析、受限 FD 失败契约、portal 配置与工作流接线。本地复跑时在仓库根目录执行 `dbus-run-session -- python3 -B -u tests/portal/headless_smoke.py "$PWD/build-portal/maa_pipewire_producer" "$PWD/build-portal/libmaa-capture.so.4" "$PWD/bindings/python/src"`，缺少 D-Bus 或 `xdg-desktop-portal` 时返回 77。
+
 ### 安装及独立消费
 
 安装及独立消费：
