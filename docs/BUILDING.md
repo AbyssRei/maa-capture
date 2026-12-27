@@ -69,6 +69,8 @@ Link ERROR、已确认的来源冲突等直接终止当前路由，不进入上�
 
 身份保证从库首次解析开始，不追溯此前的编号复用。cookie 不是授权凭据；仅验证当前连接可见的直接链接，不跟踪中间处理节点。受限 Portal 中证据不足时不交付，仍需实机验收。链接确认前到达的帧会被丢弃，若来源不再供帧则可能超时。普通 daemon 停用时结束会话并释放流，下一次连接重新解析且会话代次推进。
 
+受限 Portal FD 实测记录（2026-12-27，本地临时原型，已清理）：WSL AlmaLinux 10，GCC 14.4.1，Ninja Release，libpipewire 1.4.11，WirePlumber 0.5.10 `-p policy`，`xdg-desktop-portal` 1.20.0 前端配合脚本化 `org.freedesktop.impl.portal.ScreenCast` 后端，返回 `maa_pipewire_producer` 的合成节点；测试库为正式 `libmaa-capture.so.4`，清单提交 `f7a75c0a-dirty`。流程 `CreateSession → SelectSources(types=1) → Start → OpenPipeWireRemote` 成功。Portal 客户端权限在 daemon 日志中依次为 `set global 0 000001c8 -> 000001c0`、`set global 13 000001c8 -> 00000100`、`set global 41 000001c8 -> 000001c0`、`set default 000001c8 -> 00000000`，即只保留 core、node factory 与授权 stream 节点；受限客户端 Registry 只能看到 Client、Core 0、Factory 13 与 Node 41，看不到任何 Link 全局对象。daemon 仍实际建立了指向目标节点的流链接并进入 ACTIVE：`pw_context_create_link (41.0.0 -> 44.0.0) (isolated.synthetic) -> (python3.12)`、`paused -> active`，生产者输出 `TX` 并进入 `running`。同一受限 FD 上用独立 `pw_stream_connect`（`target.object` 为节点 serial）可到达 `STREAM_STATE streaming`，说明连接与格式协商本身可用。SDK 的 `route_verified()` 要求 `link_id != PW_ID_ANY` 且 `active`，受限客户端收不到 Link 全局对象，`connect` 在等待约 3 秒后返回 `MAA_WS_TIMEOUT`（`stage=CONNECT`，`No new PipeWire frame`）；同一 daemon 与节点改用普通 daemon 连接（`pipewire_fd=-1`）成功取得 64×48 帧作为对照。已检查 PipeWire 1.4.11、1.6.2、master 的 `impl-link.c`/`global.c`/`module-portal.c` 与 WirePlumber 0.5.13 的 `access-portal.lua`，未见向受限 Portal 客户端授予 Link 可见性的逻辑；全量 WirePlumber 模式结果相同。结论是既有 fail-closed 契约在受限 Portal 权限下的结构边界，不是间歇故障；没有修改后端判定规则。该观察来自合成无头环境，不代表真实 GNOME/KDE 桌面会话的 Portal 授权、拒绝、撤销或重连验收，按「环境或证据不足 / 未验证」记录，不计通过。
+
 PipeWire 默认严格等待；显式缓存才允许回放。`strict-consecutive` 验证连续四次超时，`cached-consecutive` 验证连续四次回放。
 
 ### PipeWire CI 与失败诊断
