@@ -311,9 +311,13 @@ jobs:
             python3 --version
             pipewire --version
             wireplumber --version
-            dbus-daemon --version | head -1
-            xdg-desktop-portal --version
-            python3 -c 'import dbus, gi; print("dbus", dbus.__version__)'
+            dbus-daemon --version 2>&1 | sed -n '1p'
+            if command -v xdg-desktop-portal >/dev/null 2>&1; then
+              xdg-desktop-portal --version
+            else
+              /usr/libexec/xdg-desktop-portal --version
+            fi
+            python3 -c 'import dbus, gi; print("dbus-python", getattr(dbus, "__version__", "installed"))'
           } | tee "$MWS_PORTAL_REPORT/environment.txt"
       - name: Test portal smoke helpers offline
         run: python3 -BI tests/test_portal_smoke.py
