@@ -200,7 +200,6 @@ def backend_main(node_id, serial, ready_token):
             kept.append(Request(handle))
             props = dbus.Dictionary({
                 "size": dbus.Struct((dbus.Int32(64), dbus.Int32(48)), signature="ii"),
-                "source_type": dbus.UInt32(1),
                 "pipewire-serial": dbus.UInt64(serial),
             }, signature="sv")
             streams = dbus.Array([(dbus.UInt32(node_id), props)],
