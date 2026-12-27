@@ -1,6 +1,6 @@
 # 发布
 
-ABI 4 尚未发布：C ABI 4，SOVERSION 4，25 个 MaaWS 导出；ABI 不匹配的绑定须通过 ABI 查询拒绝加载。软件版本为 3.0.0；发布时按下述流程另行提交版本提升。
+4.0.0 是 SDK/绑定的破坏性 MAJOR 版本，C ABI 4，SOVERSION 4，25 个 MaaWS 导出；ABI 不匹配的绑定须通过 ABI 查询拒绝加载。后续发布仍按下述流程另行提交版本提升。
 
 正式发布前确认版本未占用，
 同步 CMake、Python 元数据/__version__、Node、Rust/Cargo.lock、C# 工程和 CHANGELOG。

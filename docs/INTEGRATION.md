@@ -1,6 +1,6 @@
-# ABI 4 集成契约（未发布）
+# ABI 4 集成契约
 
-C ABI 和 SOVERSION 为 4。绑定先通过 `MaaWSGetAbiVersion` 拒绝错代库，软件版本为 3.0.0。仅使用 `MaaWSManagerCreate`，不提供其他创建入口。
+C ABI 和 SOVERSION 为 4。绑定先通过 `MaaWSGetAbiVersion` 拒绝错代库，软件版本为 4.0.0。仅使用 `MaaWSManagerCreate`，不提供其他创建入口。
 
 管理器创建时必须提交一个带标签的 CaptureTarget。monitor 使用设备 key，window 使用
 平台和 HWND/CGWindowID，可附进程 ID；Wlr 使用会话配置，PipeWire 使用 Linux 目标与外部授权，

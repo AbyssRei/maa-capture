@@ -1,6 +1,6 @@
 # maa-capture
 
-跨平台原生截图 SDK，提供 C/C++ 和六语言绑定。软件版本为 **3.0.0**；开发版本使用尚未发布的 **C ABI 4 / SOVERSION 4**，软件版本按发布流程另行提升。
+跨平台原生截图 SDK，提供 C/C++ 和六语言绑定。软件版本为 **4.0.0**，使用 **C ABI 4 / SOVERSION 4**。
 创建入口统一为 `MaaWSManagerCreate`，策略按值嵌入配置。不同 ABI 代际的 SDK、绑定和原生库不能混用；详见[迁移指南](docs/API_MIGRATION.md)。
 
 - Windows：严格按显示器设备 key 捕获；支持窗口 GDI、FramePool、DXGI 裁剪、PrintWindow、ScreenDC。FramePool 和 DXGI 可显式设置[严格原生采样年龄上限](docs/INTEGRATION.md)，默认关闭。

@@ -1,8 +1,8 @@
 # API 迁移
 
-## C ABI 4（当前，未发布）
+## 4.0.0：C ABI 3 → 4
 
-当前 C ABI 4 为破坏性接口代际，不提供其他代际的兼容入口。原生库、SDK、六语言绑定须成套替换并重新编译。先查询 `MaaWSGetAbiVersion()`，仅接受 4；不能用软件版本 3.0.0 判断布局。SOVERSION 为 4，软件 MAJOR 按发布流程另行确定。
+4.0.0 按软件 MAJOR 发布，C ABI 4 为破坏性接口代际，不提供其他代际的兼容入口。原生库、SDK、六语言绑定须成套替换并重新编译。先查询 `MaaWSGetAbiVersion()`，仅接受 4；不能用软件版本判断布局。SOVERSION 为 4，CMake SDK 消费者使用 `find_package(maa-capture 4 CONFIG REQUIRED)`，C++ 消费者须成套重编译。
 
 - 创建统一为 `MaaWSManagerCreate(&options, &error)`，不提供其他创建入口；公开 `MaaWS` 导出 25 个。配置清零，设置配置、目标及错误结构的 `struct_size`；`options.policy` 是按值嵌入的 48 字节策略，没有自己的尺寸头。C++ 使用 `options.policy.flags` 等同名字段。
 - 六语言统一使用[单份 CaptureOptions](../bindings/README.md)；缓存开关位于策略内，Rust 将策略写入 `CaptureOptions.policy` 后调用 `Manager::new`。
